@@ -1075,7 +1075,32 @@ class TestSubmitProjectFlow(TestAuthFlowBase):
         self.assertEqual(state["stage"], "")
 
 
-class TestFinishFlow(_LocalServerTestCase):
+def _read_pending_meta(base: str) -> dict:
+    return json.loads((es.PENDING_DIR / f"{base}.meta.json").read_text(encoding="utf-8"))
+
+
+def _scan_pending_uploads():
+    # 跑真实后台扫描，只去掉逐件补传间隔；调用方已替换上传传输。
+    with mock.patch.object(es.time, "sleep"):
+        es.retry_pending_uploads(cfg=dict(es.DEFAULT_CONFIG))
+
+
+class _UploadFlowTestCase(_LocalServerTestCase):
+    def _post_retry(self):
+        req = urllib.request.Request(
+            self.url("/api/retry_upload"), data=b"{}",
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req) as resp:
+            return json.loads(resp.read())
+
+    def _assert_retry_400(self):
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self._post_retry()
+        with cm.exception as resp:
+            self.assertEqual(resp.code, 400)
+
+
+class TestFinishFlow(_UploadFlowTestCase):
     """交卷端到端（M12 手动导出流，上传打桩）：清洗→预览→确认上传；
     上传失败→finished+upload_pending，清洗产物本地留存。"""
 
@@ -1084,6 +1109,8 @@ class TestFinishFlow(_LocalServerTestCase):
         self.orig = {name: getattr(es, name) for name in
                      ("upload_session", "load_cleaner")}
         es.load_cleaner = lambda: _make_fake_cleaner(with_session=True)
+        self.calls = []
+        es.upload_session = lambda cfg, meta: self.calls.append(dict(meta))
         self.write_state(
             stage="enrolled", session_id="cloud-ses-1", session_token="tok-1",
             track="track1", opened_at="1970-01-01T00:00:00+00:00")
@@ -1132,46 +1159,70 @@ class TestFinishFlow(_LocalServerTestCase):
         return code, payload
 
     def test_clean_preview_upload_success(self):
-        calls = []
-        es.upload_session = lambda cfg, meta: calls.append(meta)
         out = self._post_clean(self._kimi_zip_bytes())
         self.assertTrue(out["ok"])
         self.assertEqual(out["preview_base"], "08260001_cloud-ses-1")
         self.assertEqual(out["preview_kind"], "md")  # 假 cleaner 不产 cleaned.html
         self.assertEqual(out["agent_session_id"], "kimi-1")
-        self.assertEqual(calls, [])  # 清洗阶段绝不上传
+        self.assertEqual(self.calls, [])  # 清洗阶段绝不上传
         # 预览端点：md 纯文本
         with urllib.request.urlopen(
                 self.url("/api/preview?base=08260001_cloud-ses-1")) as resp:
             self.assertIn("text/plain", resp.headers["Content-Type"])
             self.assertIn("# cleaned", resp.read().decode("utf-8"))
+        base = out["preview_base"]
+        _scan_pending_uploads()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.read_state()["stage"], "enrolled")
+        self.assertIs(_read_pending_meta(base)["upload_confirmed"], False)
+        self.assertIs(_read_pending_meta(base)["uploaded"], False)
+
+        confirmed_on_disk = []
+
+        def record_upload(cfg, meta):
+            self.calls.append(dict(meta))
+            confirmed_on_disk.append(_read_pending_meta(base).get("upload_confirmed"))
+
+        es.upload_session = record_upload
         state = self._post_upload({"repo_url": "https://github.com/x/y"})
         self.assertEqual(state["stage"], "uploaded")
         self.assertTrue(state["uploaded"])
         self.assertEqual(state["repo_url"], "https://github.com/x/y")
-        meta = json.loads(
-            (es.PENDING_DIR / "08260001_cloud-ses-1.meta.json").read_text(encoding="utf-8"))
+        meta = _read_pending_meta(base)
         self.assertTrue(meta["uploaded"])
+        self.assertIs(meta["upload_confirmed"], True)
         self.assertEqual(meta["cleaned_jsonl"], "08260001_cloud-ses-1/cleaned.jsonl")
         self.assertTrue((es.PENDING_DIR / meta["cleaned_jsonl"]).exists())
-        self.assertEqual(calls[0]["repo_url"], "https://github.com/x/y")
+        self.assertEqual(len(self.calls), 1)
+        self.assertIs(confirmed_on_disk[0], True)
+        self.assertEqual(self.calls[0]["repo_url"], "https://github.com/x/y")
 
-    def test_upload_failure_keeps_pending(self):
+    def test_confirmed_upload_failure_is_retried_by_worker(self):
         def failing_upload(cfg, meta):
             raise es.CloudError("无法连接云端", status=0)
 
         es.upload_session = failing_upload
-        self._post_clean(self._kimi_zip_bytes())
-        state = self._post_upload()
+        base = self._post_clean(self._kimi_zip_bytes())["preview_base"]
+        repo_url = "https://github.com/x/y"
+        state = self._post_upload({"repo_url": repo_url})
         self.assertEqual(state["stage"], "finished")
         self.assertTrue(state["upload_pending"])
         self.assertFalse(state["uploaded"])
         self.assertIn("upload_error", state)
-        meta = json.loads(
-            (es.PENDING_DIR / "08260001_cloud-ses-1.meta.json").read_text(encoding="utf-8"))
+        meta = _read_pending_meta(base)
         self.assertFalse(meta["uploaded"])
+        self.assertIs(meta["upload_confirmed"], True)
         # 清洗产物仍然留存本地
         self.assertTrue((es.PENDING_DIR / meta["cleaned_jsonl"]).exists())
+
+        es.upload_session = lambda cfg, meta: self.calls.append(dict(meta))
+        _scan_pending_uploads()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0]["repo_url"], repo_url)
+        self.assertTrue(_read_pending_meta(base)["uploaded"])
+        state = self.read_state()
+        self.assertEqual(state["stage"], "uploaded")
+        self.assertNotIn("upload_pending", state)
 
     def test_upload_without_repo_url(self):
         es.upload_session = lambda cfg, meta: None
@@ -1183,18 +1234,16 @@ class TestFinishFlow(_LocalServerTestCase):
         self.assertEqual(meta["repo_url"], "")
 
     def test_upload_rejects_bad_repo_url(self):
-        calls = []
-        es.upload_session = lambda cfg, meta: calls.append(meta)
-        self._post_clean(self._kimi_zip_bytes())
+        base = self._post_clean(self._kimi_zip_bytes())["preview_base"]
         code, payload = self._post_upload_error({"repo_url": "github.com/x/y"})
         self.assertEqual(code, 400)
         self.assertIn("仓库链接格式不正确", payload["error"])
         # stage 不变，无任何上传副作用
         self.assertEqual(self.read_state()["stage"], "enrolled")
-        self.assertEqual(calls, [])
-        meta = json.loads(
-            (es.PENDING_DIR / "08260001_cloud-ses-1.meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(self.calls, [])
+        meta = _read_pending_meta(base)
         self.assertFalse(meta["uploaded"])
+        self.assertIs(meta["upload_confirmed"], False)
 
     def test_upload_accepts_http_repo_url(self):
         es.upload_session = lambda cfg, meta: None
@@ -1219,7 +1268,7 @@ class TestFinishFlow(_LocalServerTestCase):
         self.assertIn("清洗", payload["error"])
 
 
-class TestSlotUploadFlow(_LocalServerTestCase):
+class TestSlotUploadFlow(_UploadFlowTestCase):
     """多题考试逐题提交槽：每题独立清洗（X-Slot）、独立上传（meta.slot_index），
     不合并；失败的题由补传 worker 逐题重传，全部传完才收敛到完成页。"""
 
@@ -1357,20 +1406,61 @@ class TestSlotUploadFlow(_LocalServerTestCase):
         self.assertIn("逐题清洗", payload["error"])
         self.assertEqual(self.calls, [])
 
-    def test_worker_uploads_slot_metas_individually(self):
-        self._clean_slot(0)
-        es.retry_pending_uploads()
-        # 槽位件也各自补传（不再等合并件）
-        self.assertEqual(len(self.calls), 1)
-        self.assertEqual(self.calls[0]["slot_index"], 0)
-        self.assertEqual(self.read_state()["stage"], "uploaded")
+    def test_cleaned_slots_are_not_uploaded_by_worker(self):
+        bases = [self._clean_slot(slot)["preview_base"] for slot in (0, 2)]
+        with urllib.request.urlopen(self.url(f"/api/preview?base={bases[1]}")) as resp:
+            self.assertIn(b"# cleaned", resp.read())
+
+        _scan_pending_uploads()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.read_state()["stage"], "enrolled")
+        for base in bases:
+            meta = _read_pending_meta(base)
+            self.assertIs(meta["upload_confirmed"], False)
+            self.assertIs(meta["uploaded"], False)
+
+    def test_recleaning_same_slot_revokes_confirmation(self):
+        def fail(cfg, meta):
+            self.calls.append(dict(meta))
+            raise es.CloudError("无法连接云端", status=0)
+
+        base = self._clean_slot(1)["preview_base"]
+        es.upload_session = fail
+        self.assertTrue(self._post_upload()["upload_pending"])
+        self.assertEqual([c["slot_index"] for c in self.calls], [1])
+        self.assertIs(_read_pending_meta(base)["upload_confirmed"], True)
+
+        self.assertEqual(self._clean_slot(1)["preview_base"], base)
+        self.calls.clear()
+        es.upload_session = lambda cfg, meta: self.calls.append(dict(meta))
+        _scan_pending_uploads()
+        self._assert_retry_400()
+        self.assertEqual(self.calls, [])
+        meta = _read_pending_meta(base)
+        self.assertIs(meta["upload_confirmed"], False)
+        self.assertIs(meta["uploaded"], False)
+
+    def test_manual_retry_without_confirmed_slots_400(self):
+        base0 = self._clean_slot(0)["preview_base"]
+        base1 = self._clean_slot(1)["preview_base"]
+        legacy = _read_pending_meta(base1)
+        legacy.pop("upload_confirmed", None)
+        es.save_meta(base1, legacy)
+
+        self._assert_retry_400()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.read_state()["stage"], "enrolled")
+        self.assertIs(_read_pending_meta(base0)["upload_confirmed"], False)
+        self.assertEqual(_read_pending_meta(base1), legacy)
 
     def test_failure_then_worker_retries_failed_slot(self):
-        self._clean_slot(0)
-        self._clean_slot(1)
+        bases = [self._clean_slot(slot)["preview_base"] for slot in (0, 1)]
+        confirmed_on_disk = []
 
         def fail_slot1(cfg, meta):
-            if meta.get("slot_index") == 1:
+            idx = meta["slot_index"]
+            confirmed_on_disk.append(_read_pending_meta(bases[idx]).get("upload_confirmed"))
+            if idx == 1:
                 raise es.CloudError("无法连接云端", status=0)
             self.calls.append(dict(meta))
 
@@ -1380,85 +1470,202 @@ class TestSlotUploadFlow(_LocalServerTestCase):
         self.assertTrue(state["upload_pending"])
         self.assertIn("第 2 题", state["upload_error"])
         self.assertEqual(len(self.calls), 1)  # 只有第 1 题成功
+        self.assertEqual(len(confirmed_on_disk), 2)
+        for flag in confirmed_on_disk:
+            self.assertIs(flag, True)
+        self.assertIs(_read_pending_meta(bases[1])["upload_confirmed"], True)
+        self.assertIs(_read_pending_meta(bases[1])["uploaded"], False)
         # worker 补传失败的第 2 题，全部传完后收敛到完成页
         es.upload_session = lambda cfg, meta: self.calls.append(dict(meta))
-        es.retry_pending_uploads()
-        self.assertEqual(len(self.calls), 2)
-        self.assertEqual(self.calls[1]["slot_index"], 1)
+        _scan_pending_uploads()
+        self.assertEqual([c["slot_index"] for c in self.calls], [0, 1])
+        self.assertTrue(_read_pending_meta(bases[1])["uploaded"])
         self.assertEqual(self.read_state()["stage"], "uploaded")
 
+    def test_manual_retry_skips_slot_cleaned_after_confirmation(self):
+        self._clean_slot(0)
+        failed_base = self._clean_slot(1)["preview_base"]
 
-class TestRetryUpload(_LocalServerTestCase):
+        def fail_slot1(cfg, meta):
+            if meta["slot_index"] == 1:
+                raise es.CloudError("无法连接云端", status=0)
+            self.calls.append(dict(meta))
+
+        es.upload_session = fail_slot1
+        self.assertTrue(self._post_upload()["upload_pending"])
+        self.assertEqual([c["slot_index"] for c in self.calls], [0])
+        unconfirmed_base = self._clean_slot(2)["preview_base"]
+
+        self.calls.clear()
+        es.upload_session = lambda cfg, meta: self.calls.append(dict(meta))
+        self._post_retry()
+        self.assertEqual([c["slot_index"] for c in self.calls], [1])
+        self.assertTrue(_read_pending_meta(failed_base)["uploaded"])
+        meta = _read_pending_meta(unconfirmed_base)
+        self.assertIs(meta["upload_confirmed"], False)
+        self.assertIs(meta["uploaded"], False)
+
+    def test_manual_retry_converges_already_uploaded_legacy_slots(self):
+        bases = [self._clean_slot(slot)["preview_base"] for slot in (0, 1)]
+        for base in bases:
+            meta = _read_pending_meta(base)
+            meta.pop("upload_confirmed", None)
+            meta["uploaded"] = True
+            es.save_meta(base, meta)
+
+        state = self._post_retry()
+        self.assertEqual(state["stage"], "uploaded")
+        self.assertTrue(state["uploaded"])
+        self.assertEqual(self.calls, [])
+
+
+class TestRetryUpload(_UploadFlowTestCase):
     def setUp(self):
         self.install_tmp_dirs()
-        self.start_server()
         self.orig_upload = es.upload_session
+        self.calls = []
+        es.upload_session = lambda cfg, meta: self.calls.append(dict(meta))
+        self.start_server()
 
     def tearDown(self):
         es.upload_session = self.orig_upload
         self.stop_server()
         self.restore_dirs()
 
-    def _post(self, path):
-        req = urllib.request.Request(self.url(path), data=b"{}",
-                                     headers={"Content-Type": "application/json"},
-                                     method="POST")
-        with urllib.request.urlopen(req) as resp:
-            return json.loads(resp.read())
+    def _seed_pending(self, **extra):
+        self.write_state(stage="finished", pending_base="08260001_s1",
+                         session_id="s1", session_token="t", uploaded=False,
+                         upload_pending=True, upload_error="旧版上传失败")
+        meta = {"session_id": "s1", "session_token": "t",
+                "student_id": "08260001", "cleaned_jsonl": "s1/cleaned.jsonl",
+                "uploaded": False, **extra}
+        cleaned = es.PENDING_DIR / meta["cleaned_jsonl"]
+        cleaned.parent.mkdir(exist_ok=True)
+        cleaned.write_bytes(b"{}\n")
+        es.save_meta("08260001_s1", meta)
+        return meta
 
     def test_retry_success(self):
-        self.write_state(stage="finished", pending_base="08260001_s1",
-                         uploaded=False, upload_pending=True)
-        es.PENDING_DIR.joinpath("08260001_s1.meta.json").write_text(
-            json.dumps({"session_id": "s1", "session_token": "t",
-                        "student_id": "08260001", "cleaned_jsonl": "s1/cleaned.jsonl",
-                        "uploaded": False}),
-            encoding="utf-8")
-        es.PENDING_DIR.joinpath("s1").mkdir()
-        es.PENDING_DIR.joinpath("s1", "cleaned.jsonl").write_bytes(b"{}")
-        calls = []
+        self._seed_pending(upload_confirmed=True)
 
         def locked_upload(cfg, meta):
             # 手动重试与后台补传 worker 互斥：上传时必须持有 _upload_lock
             self.assertTrue(es._upload_lock.locked())
-            calls.append(meta)
+            self.calls.append(dict(meta))
 
         es.upload_session = locked_upload
-        state = self._post("/api/retry_upload")
+        state = self._post_retry()
         self.assertEqual(state["stage"], "uploaded")
         self.assertTrue(state["uploaded"])
         self.assertNotIn("upload_pending", state)
-        meta = json.loads(
-            es.PENDING_DIR.joinpath("08260001_s1.meta.json").read_text(encoding="utf-8"))
-        self.assertTrue(meta["uploaded"])
-        self.assertEqual(len(calls), 1)
+        self.assertTrue(_read_pending_meta("08260001_s1")["uploaded"])
+        self.assertEqual(len(self.calls), 1)
 
     def test_retry_failure_reports_pending(self):
-        self.write_state(stage="finished", pending_base="08260001_s1",
-                         uploaded=False, upload_pending=True)
-        es.PENDING_DIR.joinpath("08260001_s1.meta.json").write_text(
-            json.dumps({"uploaded": False}), encoding="utf-8")
+        self._seed_pending(upload_confirmed=True)
 
         def failing(cfg, meta):
             raise es.CloudError("无法连接云端", status=0)
 
         es.upload_session = failing
-        state = self._post("/api/retry_upload")
+        state = self._post_retry()
         self.assertEqual(state["stage"], "finished")
         self.assertTrue(state["upload_pending"])
         # 失败文案走白话翻译（与交卷失败口径一致），不暴露原始异常文本
         self.assertIn("pending_upload", state["upload_error"])
         self.assertIn("重试上传", state["upload_error"])
+        self.assertIs(_read_pending_meta("08260001_s1")["upload_confirmed"], True)
+
+    def test_retry_rejects_unconfirmed_pending_400(self):
+        for flags in ({}, {"upload_confirmed": False}, {"upload_confirmed": 1},
+                      {"upload_confirmed": "true"}):
+            with self.subTest(flags=flags):
+                meta = self._seed_pending(**flags)
+                self._assert_retry_400()
+                self.assertEqual(self.calls, [])
+                self.assertEqual(_read_pending_meta("08260001_s1"), meta)
+                self.assertEqual(self.read_state()["stage"], "finished")
+
+    def test_replacing_attachment_revokes_pending_confirmation(self):
+        self._seed_pending(upload_confirmed=True, attachment_name="work.zip")
+        dest = es.PENDING_DIR / "attachment_08260001.zip"
+        dest.write_bytes(b"PK-old-data")
+        req = urllib.request.Request(
+            self.url("/api/attachment"), data=b"PK-new-data",
+            headers={"X-Filename": "work.zip"}, method="PUT")
+        with urllib.request.urlopen(req) as resp:
+            self.assertEqual(resp.status, 200)
+
+        self.assertEqual(dest.read_bytes(), b"PK-new-data")
+        self.assertIs(_read_pending_meta("08260001_s1")["upload_confirmed"], False)
+        self._assert_retry_400()
+        _scan_pending_uploads()
+        self.assertEqual(self.calls, [])
+        with urllib.request.urlopen(self.url("/api/state")) as resp:
+            self.assertEqual(json.load(resp)["stage"], "enrolled")
+
+        req = urllib.request.Request(self.url("/api/upload_cleaned"), data=b"{}",
+                                     method="POST")
+        with urllib.request.urlopen(req) as resp:
+            self.assertEqual(json.load(resp)["stage"], "uploaded")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0]["attachment_name"], "work.zip")
+        self.assertIs(self.calls[0]["upload_confirmed"], True)
+
+    def test_removing_attachment_revokes_pending_confirmation(self):
+        self._seed_pending(upload_confirmed=True, attachment_name="work.zip")
+        dest = es.PENDING_DIR / "attachment_08260001.zip"
+        dest.write_bytes(b"PK-old-data")
+        req = urllib.request.Request(self.url("/api/attachment"), method="DELETE")
+        with urllib.request.urlopen(req) as resp:
+            self.assertEqual(resp.status, 200)
+
+        self.assertFalse(dest.exists())
+        self.assertIs(_read_pending_meta("08260001_s1")["upload_confirmed"], False)
+        self._assert_retry_400()
+        _scan_pending_uploads()
+        self.assertEqual(self.calls, [])
+
+    def test_state_returns_legacy_pending_to_confirmation_without_writing_meta(self):
+        self._seed_pending()  # 旧版 meta：uploaded=False，无 upload_confirmed
+        base = "08260001_s1"
+        path = es.PENDING_DIR / f"{base}.meta.json"
+        before = path.read_bytes()
+
+        with mock.patch.object(es, "save_meta", wraps=es.save_meta) as save_meta:
+            with urllib.request.urlopen(self.url("/api/state")) as resp:
+                state = json.loads(resp.read())
+            save_meta.assert_not_called()
+
+        self.assertEqual(state["stage"], "enrolled")
+        self.assertEqual(state["pending_base"], base)  # 保留原件供预览
+        self.assertEqual(state["slots"]["0"]["base"], base)
+        self.assertIs(state["uploaded"], False)
+        self.assertNotIn("upload_pending", state)
+        self.assertNotIn("upload_error", state)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.calls, [])
+
+        req = urllib.request.Request(
+            self.url("/api/upload_cleaned"), data=b"{}",
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req) as resp:
+            self.assertEqual(json.loads(resp.read())["stage"], "uploaded")
+        self.assertEqual(len(self.calls), 1)
+        self.assertIs(self.calls[0]["upload_confirmed"], True)
+
+    def test_retry_converges_already_uploaded_legacy_meta(self):
+        meta = self._seed_pending(uploaded=True)
+        state = self._post_retry()
+        self.assertEqual(state["stage"], "uploaded")
+        self.assertTrue(state["uploaded"])
+        self.assertNotIn("upload_pending", state)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(_read_pending_meta("08260001_s1"), meta)
 
     def test_retry_without_pending_base_400(self):
         self.write_state(stage="finished")
-        req = urllib.request.Request(self.url("/api/retry_upload"), data=b"{}",
-                                     headers={"Content-Type": "application/json"},
-                                     method="POST")
-        with self.assertRaises(urllib.error.HTTPError) as cm:
-            urllib.request.urlopen(req)
-        self.assertEqual(cm.exception.code, 400)
-        cm.exception.close()
+        self._assert_retry_400()
 
 
 class TestUploadWorkerLoop(unittest.TestCase):
@@ -1482,9 +1689,9 @@ class TestUploadWorkerLoop(unittest.TestCase):
         es.PENDING_DIR = self.orig_pending
         self.tmp.cleanup()
 
-    def _unuploaded_meta(self):
+    def _confirmed_pending_meta(self):
         (es.PENDING_DIR / "a.meta.json").write_text(
-            json.dumps({"uploaded": False}), encoding="utf-8")
+            json.dumps({"uploaded": False, "upload_confirmed": True}), encoding="utf-8")
 
     def _start(self, fake_retry, interval=0.01):
         es.retry_pending_uploads = fake_retry
@@ -1493,7 +1700,7 @@ class TestUploadWorkerLoop(unittest.TestCase):
         self.thread.start()
 
     def test_first_pass_runs_immediately_and_loops(self):
-        self._unuploaded_meta()
+        self._confirmed_pending_meta()
         calls = []
         enough = threading.Event()
 
@@ -1513,7 +1720,7 @@ class TestUploadWorkerLoop(unittest.TestCase):
         self.assertEqual(calls, [])  # 没有待补传项就空转休眠
 
     def test_worker_survives_round_exception(self):
-        self._unuploaded_meta()
+        self._confirmed_pending_meta()
         calls = []
         recovered = threading.Event()
 
@@ -1527,7 +1734,7 @@ class TestUploadWorkerLoop(unittest.TestCase):
         self.assertTrue(recovered.wait(timeout=5), "单轮异常后循环未继续")
 
     def test_worker_holds_upload_lock(self):
-        self._unuploaded_meta()
+        self._confirmed_pending_meta()
         seen = []
         ran = threading.Event()
 
@@ -1541,7 +1748,7 @@ class TestUploadWorkerLoop(unittest.TestCase):
 
     def test_worker_waits_for_manual_upload_lock(self):
         # 手动重试/交卷持锁上传期间，worker 轮次不得并发补传同一件
-        self._unuploaded_meta()
+        self._confirmed_pending_meta()
         calls = []
         ran = threading.Event()
 
@@ -1560,37 +1767,41 @@ class TestUploadWorkerLoop(unittest.TestCase):
 
 
 class TestRetryPendingWorker(unittest.TestCase):
-    def test_worker_uploads_only_unuploaded_and_marks_meta(self):
-        tmp = tempfile.TemporaryDirectory()
-        orig_pending = es.PENDING_DIR
-        es.PENDING_DIR = Path(tmp.name) / "pending"
-        es.PENDING_DIR.mkdir(parents=True)
-        orig_upload = es.upload_session
-        orig_sleep = es.time.sleep
-        es.time.sleep = lambda s: None
-        try:
-            cleaned = es.PENDING_DIR / "a" / "cleaned.jsonl"
-            cleaned.parent.mkdir()
-            cleaned.write_bytes(b"{}")
-            es.PENDING_DIR.joinpath("a.meta.json").write_text(
-                json.dumps({"uploaded": False, "cleaned_jsonl": "a/cleaned.jsonl",
-                            "session_id": "s", "session_token": "t",
-                            "student_id": "08260001"}),
-                encoding="utf-8")
-            es.PENDING_DIR.joinpath("done.meta.json").write_text(
-                json.dumps({"uploaded": True}), encoding="utf-8")
-            calls = []
-            es.upload_session = lambda cfg, meta: calls.append(meta["session_id"])
-            es.retry_pending_uploads(cfg=dict(es.DEFAULT_CONFIG))
-            self.assertEqual(calls, ["s"])
-            meta = json.loads(
-                es.PENDING_DIR.joinpath("a.meta.json").read_text(encoding="utf-8"))
-            self.assertTrue(meta["uploaded"])
-        finally:
-            es.upload_session = orig_upload
-            es.time.sleep = orig_sleep
-            es.PENDING_DIR = orig_pending
-            tmp.cleanup()
+    def test_worker_uploads_only_strictly_confirmed_pending_meta(self):
+        queue = {
+            "confirmed": {"upload_confirmed": True},
+            "legacy": {},
+            "preview": {"upload_confirmed": False},
+            "numeric": {"upload_confirmed": 1},
+            "string": {"upload_confirmed": "true"},
+            "done": {"uploaded": True, "upload_confirmed": True},
+            "legacy_done": {"uploaded": True},
+        }
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(es, "PENDING_DIR", Path(tmp) / "pending"), \
+                mock.patch.object(es, "STATE_PATH", Path(tmp) / "state.json"), \
+                mock.patch.object(es, "upload_session", side_effect=
+                                  lambda cfg, meta: calls.append(meta["session_id"])):
+            before = {}
+            for base, flags in queue.items():
+                cleaned = es.PENDING_DIR / base / "cleaned.jsonl"
+                cleaned.parent.mkdir(parents=True)
+                cleaned.write_bytes(b"{}\n")
+                es.save_meta(base, {"uploaded": False, "session_id": base,
+                                    "session_token": "t", "student_id": "08260001",
+                                    "cleaned_jsonl": f"{base}/cleaned.jsonl", **flags})
+                before[base] = _read_pending_meta(base)
+
+            self.assertTrue(es._has_unuploaded_meta())
+            _scan_pending_uploads()
+            self.assertEqual(calls, ["confirmed"])
+            self.assertEqual(_read_pending_meta("confirmed"),
+                             {**before["confirmed"], "uploaded": True})
+            for base in queue.keys() - {"confirmed"}:
+                with self.subTest(base=base):
+                    self.assertEqual(_read_pending_meta(base), before[base])
+            self.assertFalse(es._has_unuploaded_meta())
 
 
 class TestAgentConfig(unittest.TestCase):
@@ -2270,13 +2481,15 @@ class TestKitUpdateCheck(unittest.TestCase):
         return dict(es.DEFAULT_CONFIG)
 
     def test_newer_version_returns_info(self):
-        payload = {"version": "2026.10.14-1",
+        date, build = es.KIT_VERSION.rsplit("-", 1)
+        next_version = f"{date}-{int(build) + 1}"
+        payload = {"version": next_version,
                    "url": "https://example.com/kit.exe",
                    "sha256": "ab", "notes": "修复问题"}
         with mock.patch.object(es, "cloud_request",
                                return_value=(200, payload)):
             info = es.check_kit_update(self._cfg())
-        self.assertEqual(info["version"], "2026.10.14-1")
+        self.assertEqual(info["version"], next_version)
         self.assertEqual(info["url"], "https://example.com/kit.exe")
         self.assertEqual(info["sha256"], "ab")
         self.assertEqual(info["notes"], "修复问题")
