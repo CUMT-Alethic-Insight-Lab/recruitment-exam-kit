@@ -31,6 +31,7 @@ import traceback
 import uuid
 import zipfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 IS_FROZEN = getattr(sys, "frozen", False)
 APP_BASE = Path(sys._MEIPASS) if IS_FROZEN else Path(__file__).resolve().parent
@@ -153,6 +154,48 @@ def locate_payload():
     raise InstallError(
         "没有找到安装包内置文件（payload）。",
         "locate_payload: _MEIPASS=%s, %s 与 %s 都不完整" % (APP_BASE, candidate, comp_dir))
+
+
+def _valid_http_base(value):
+    if not isinstance(value, str) or not value or any(ch.isspace() for ch in value):
+        return False
+    try:
+        address = urlsplit(value)
+        return (address.scheme in ("http", "https") and bool(address.hostname)
+                and address.port != 0 and not address.query and not address.fragment)
+    except ValueError:
+        return False
+
+
+def read_installed_config(target):
+    path = target / "config.json"
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if (target / "state.json").exists() or (target / "pending_upload").exists():
+            raise InstallError(
+                "找到旧版考试数据，但缺少 config.json。请联系组织者恢复原配置后再升级。",
+                "missing config for existing exam data: %s" % path) from None
+        return None
+    except (OSError, ValueError):
+        raise InstallError(
+            "原来的 config.json 无法读取。请联系组织者修复配置后再升级。",
+            "cannot read or parse installed config: %s" % path) from None
+
+    if not isinstance(cfg, dict):
+        raise InstallError("原来的 config.json 格式有误。请联系组织者修复配置后再升级。",
+                           "installed config is not a JSON object: %s" % path)
+    campaign_id = cfg.get("campaign_id")
+    mode = cfg.get("upload_mode", "cloud")
+    if (not _valid_http_base(cfg.get("cloud_base"))
+            or not isinstance(campaign_id, str) or not campaign_id.strip()
+            or any(ch.isspace() or ch in "/?#" for ch in campaign_id)
+            or mode not in ("cloud", "lan")
+            or (mode == "lan" and not _valid_http_base(cfg.get("lan_receiver_base")))):
+        raise InstallError(
+            "原配置的考试地址、届次或上传设置有误。请联系组织者修复配置后再升级。",
+            "invalid installed upload settings: %s" % path)
+    return cfg
 
 
 # --------------------------------------------------------------------------
@@ -590,6 +633,7 @@ class Engine:
     def step_extract_kit(self):
         self.logger.say("开始安装。目标文件夹：%s" % self.target,
                         "target=%s stage_only=%s debug=%s" % (self.target, self.stage_only, self.debug))
+        read_installed_config(self.target)
         self.target.mkdir(parents=True, exist_ok=True)
         for name in REQUIRED_KIT_FILES + OPTIONAL_KIT_FILES:
             src = self.payload.kit_file(name)
@@ -601,9 +645,13 @@ class Engine:
                 self.logger.say("说明文件 %s 缺失，跳过（不影响使用）。" % name,
                                 "optional kit file missing: %s" % src)
                 continue
+            if name == "config.json":
+                continue  # 配置由下一步写入，修复安装需要先读取旧配置。
             shutil.copy2(src, self.target / name)
             self.logger.tech("copy %s -> %s" % (src, self.target / name))
         for name in REQUIRED_KIT_FILES:
+            if name == "config.json":
+                continue
             if not (self.target / name).is_file():
                 raise InstallError(
                     "考试系统文件没有复制成功（缺 %s）。" % name,
@@ -617,8 +665,7 @@ class Engine:
             "机试作答方式：\n"
             "1. 双击桌面的「启动考试系统」快捷方式，等待浏览器打开机试页面。\n"
             "2. 考试系统会自动在本文件夹里打开你的 AI 作答工具（网页界面）。\n"
-            "3. 请在本文件夹中使用 AI 工具完成答题——考试系统会自动发现这里产生的作答记录，\n"
-            "   交卷时自动清洗并上传。\n"
+            "3. 请在本文件夹中使用 AI 工具完成答题。交卷时先清洗会话并检查预览，再确认上传。\n"
             "4. 请不要移动、重命名或删除本文件夹。\n\n"
             "如有问题请截图联系组织者。\n",
             encoding="utf-8")
@@ -626,24 +673,28 @@ class Engine:
                         "workdir=%s note=%s" % (workdir, note))
 
     def step_write_config(self):
-        src = self.payload.kit_file("config.json")
-        with open(src, encoding="utf-8") as f:
-            cfg = json.load(f)
-        # 只改 agent 与 agent_workdir；web 指令/云端地址/端口等保持 kit 默认
+        cfg = read_installed_config(self.target)
+        if cfg is None:
+            src = self.payload.kit_file("config.json")
+            cfg = json.loads(src.read_text(encoding="utf-8"))
+            cfg["agent_workdir"] = str(self.target / WORKDIR_NAME)
         cfg["agent"] = self.agent
-        cfg["agent_workdir"] = str(self.target / WORKDIR_NAME)
         dst = self.target / "config.json"
-        with open(dst, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-        with open(dst, encoding="utf-8") as f:      # 写后回读校验
-            back = json.load(f)
-        if back.get("agent") != self.agent \
-                or back.get("agent_workdir") != str(self.target / WORKDIR_NAME):
-            raise InstallError("考试系统配置写入校验失败。",
-                               "config.json write-back mismatch: %s" % back)
+        staged = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.target,
+                                             prefix=".config-", suffix=".tmp", delete=False) as output:
+                staged = Path(output.name)
+                json.dump(cfg, output, ensure_ascii=False, indent=2)
+            if json.loads(staged.read_text(encoding="utf-8")) != cfg:
+                raise InstallError("考试系统配置写入校验失败。", "config.json write-back mismatch")
+            staged.replace(dst)
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
         self.logger.say("已写入考试系统配置（作答工具：%s）。" % AGENT_LABELS[self.agent],
                         "config.json: agent=%s agent_workdir=%s"
-                        % (back.get("agent"), back.get("agent_workdir")))
+                        % (cfg["agent"], cfg.get("agent_workdir", "")))
 
     def step_component(self, key):
         comp = self._component(key)
@@ -988,11 +1039,11 @@ def run_gui():
 
             self.spec = load_spec()
             self.payload = locate_payload()
-            self.agent = "kimi"
+            self.agent = None
             self.check_results = {}
             self.engine = None
-            self.desktop = None
-            self.target_dir = None
+            self.desktop = get_desktop_path()
+            self.target_dir = Path(self.desktop) / INSTALL_DIR_NAME
             self.debug_enabled = "--debug" in sys.argv
             self.log_queue = queue.Queue()
             self.runner = None
@@ -1196,6 +1247,16 @@ def run_gui():
         def on_show(self):
             for w in self.winfo_children():
                 w.destroy()
+            wz = self.wizard
+            try:
+                cfg = read_installed_config(wz.target_dir) or {}
+            except InstallError as exc:
+                self.head("请先检查原考试配置", exc.friendly)
+                self.nav(back=lambda: wz.show("WelcomePage"))
+                return
+            if wz.agent is None:
+                installed_agent = cfg.get("agent")
+                wz.agent = installed_agent if installed_agent in ("kimi", "opencode") else "kimi"
             self.head("选择你的 AI 作答工具", "考试时你将用它来和 AI 一起写代码，二选一即可")
             box = tk.Frame(self, bg="#f5f6fa")
             box.pack(fill="both", expand=True, padx=36)
@@ -1275,8 +1336,6 @@ def run_gui():
             self.hint = tk.Label(box, text="", font=F(10), bg="#f5f6fa", fg="#b45309",
                                  anchor="w", wraplength=660, justify="left")
             self.hint.pack(fill="x", pady=(6, 0))
-            wz.desktop = get_desktop_path()
-            wz.target_dir = Path(wz.desktop) / INSTALL_DIR_NAME
             self.target_lbl.configure(text="考试系统将安装到：%s" % wz.target_dir)
             self.nav(back=lambda: self.wizard.show("AgentPage"),
                      next_cmd=self.go_next, next_text="开始安装",
@@ -1298,7 +1357,8 @@ def run_gui():
                 go_on = messagebox.askyesno(
                     "已存在安装文件夹",
                     "桌面上已经有「%s」文件夹（可能之前安装过）。\n\n"
-                    "选「是」：进入修复模式——重新解压覆盖考试系统文件，已装组件自动跳过；\n"
+                    "选「是」：进入修复模式，更新程序并保留考试配置和作答数据。"
+                    "作答工具采用本次选择，已装组件自动跳过。\n"
                     "选「否」：退出安装器（什么都不会改动）。"
                     % INSTALL_DIR_NAME)
                 if not go_on:
@@ -1568,12 +1628,9 @@ def run_stage(stage_dir, agent, debug):
         logger.say(("  [√] %s" if exists else "  [×] 缺失 %s") % name,
                    "" if exists else "missing staged file: %s" % p)
         ok = ok and exists
-    cfg_path = stage / "config.json"
-    if cfg_path.is_file():
-        with open(cfg_path, encoding="utf-8") as f:
-            cfg = json.load(f)
-        good = cfg.get("agent") == agent \
-            and cfg.get("agent_workdir") == str(stage / WORKDIR_NAME)
+    if not errors:
+        cfg = read_installed_config(stage) or {}
+        good = cfg.get("agent") == engine.agent
         logger.say("  [%s] config.json (agent=%s, agent_workdir=%s)"
                    % ("√" if good else "×", cfg.get("agent"), cfg.get("agent_workdir")),
                    "config.json content check")
