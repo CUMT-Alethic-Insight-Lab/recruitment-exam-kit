@@ -342,8 +342,9 @@ class TestDomainLoopFlow(_FreeCreationBase):
         out = self.post_json("/api/enroll", {"track": "track3", "domain": domain})
         self.assertEqual(out["stage"], "enrolled")
         self.assertEqual(out["domain_tags"], [domain])
-        self._clean_current()
-        return self.post_json("/api/upload_cleaned", {"repo_url": repo_url})
+        cleaned = self._clean_current()
+        return self.post_json("/api/upload_cleaned", {"repo_url": repo_url,
+                                                    "upload_revision": cleaned["upload_revision"]})
 
     def test_first_domain_submit_returns_to_wizard(self):
         self.login_free()
@@ -398,8 +399,9 @@ class TestDomainLoopFlow(_FreeCreationBase):
 
     def _submit_domain_after_enroll(self, domain: str, repo_url: str = ""):
         """已 enroll 后的后半程：清洗 → 上传。"""
-        self._clean_current()
-        return self.post_json("/api/upload_cleaned", {"repo_url": repo_url})
+        cleaned = self._clean_current()
+        return self.post_json("/api/upload_cleaned", {"repo_url": repo_url,
+                                                    "upload_revision": cleaned["upload_revision"]})
 
     def test_single_domain_student_finishes_to_done_page(self):
         self.cloud.app_domains = ["llm_arch"]
@@ -759,7 +761,7 @@ class TestScanSessionsOpenCode(_ScanFlowBase):
             .read_text(encoding="utf-8"))
         self.assertEqual(raw["info"]["id"], "ses_in")
         self.assertEqual(raw["messages"][0]["parts"][0]["text"], "db 作答内容")
-        state = self._post("/api/upload_cleaned", {})
+        state = self._post("/api/upload_cleaned", {"upload_revision": out["upload_revision"]})
         self.assertEqual(state["stage"], "uploaded")
         meta = json.loads(
             (es.PENDING_DIR / "08260001_cloud-ses-1.meta.json")
@@ -784,7 +786,7 @@ class TestScanSessionsOpenCode(_ScanFlowBase):
         finally:
             es.opencode_export_session = orig_export
         self.assertTrue(out["ok"])
-        state = self._post("/api/upload_cleaned", {})
+        state = self._post("/api/upload_cleaned", {"upload_revision": out["upload_revision"]})
         self.assertEqual(state["agent_session_id"], "ses_in")
         meta = json.loads(
             (es.PENDING_DIR / "08260001_cloud-ses-1.meta.json")
@@ -894,7 +896,7 @@ class TestScanSessionsKimi(_LocalServerTestCase):
                          {"kind": "kimi", "session_id": "kimi_in"})
         self.assertTrue(out["ok"])
         self.assertEqual(out["agent_session_id"], "kimi_in")
-        state = self._post("/api/upload_cleaned", {})
+        state = self._post("/api/upload_cleaned", {"upload_revision": out["upload_revision"]})
         self.assertEqual(state["stage"], "uploaded")
         meta = json.loads(
             (es.PENDING_DIR / "08260001_cloud-ses-1.meta.json")

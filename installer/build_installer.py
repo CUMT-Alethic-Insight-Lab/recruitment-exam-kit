@@ -58,10 +58,7 @@ DOWNLOAD_HINTS = {
         "（非下载件）构建机执行：npm install --prefix <tmp> @moonshot-ai/kimi-code@0.40.1 "
         "后对整个 node_modules/ 打 zip，重制步骤见 installer/COMPONENTS.md §5",
     "tsnet-socks.zip":
-        "（非下载件）仓库内 go build 产出：cd tsnet-socks && "
-        "CGO_ENABLED=0 go build -ldflags=\"-s -w\" -o tsnet-socks.exe . "
-        "（源码 tsnet-socks/main.go + go.mod），再把 tsnet-socks.exe "
-        "单文件打成 zip 根层平铺包，详见 installer/COMPONENTS.md §7",
+        "按 installer/COMPONENTS.md §7 用 Go 1.26.6 重制含许可通知和来源记录的 ZIP",
 }
 
 
