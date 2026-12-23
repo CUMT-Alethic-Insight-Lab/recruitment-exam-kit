@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "updated": "2026-09-30",
-  "authority": "数值已按 R1 线 COMPONENTS.md（实测验证日期 2026-09-05）回填核对；SHA256 与 payload_cache/ 现有文件自算哈希一致。installer_app.py 只读本文件取参数，不硬编码任何版本号。2026-09-30 追加 tailscale 组件（COMPONENTS.md §7，仓库内 go build 产出的 tsnet-socks.exe 单文件 zip，非官网下载件）。",
+  "updated": "2026-12-24",
+  "authority": "数值已按 R1 线 COMPONENTS.md（实测验证日期 2026-09-05）回填核对；SHA256 与 payload_cache/ 现有文件自算哈希一致。installer_app.py 只读本文件取参数，不硬编码任何版本号。2026-12-24 按 COMPONENTS.md §7 重制 tailscale 组件，压缩包附第三方许可证和构建来源记录。",
   "placeholders": {
     "说明": "所有曾标 TODO 的字段已按 COMPONENTS.md 回填；COMPONENTS.md 后续更新（如 opencode 版本刷新）时直接覆盖本文件对应字段即可。",
     "opencode_free_models": "免费模型为 OpenCode Zen 限时 $0 型号，出货前建议再刷 opencode.ai/docs/zen/ 确认（COMPONENTS.md §10）"
@@ -151,8 +151,8 @@
       "label": "Tailscale 组网通道（tsnet-socks）",
       "kind": "zip_flat",
       "file": "tsnet-socks.zip",
-      "sha256": "8ffb36476db3814cf781ad2121f951eb9dcd52789460d287172357bb23053442",
-      "size": 8656141,
+      "sha256": "5371e300f1d353c8474a7baf5feb5202bb9e14b5a2625baf5ee6a52b36675e1e",
+      "size": 8675149,
       "target_dir": "%LOCALAPPDATA%\\Programs\\AlethicTools\\tailscale",
       "verify_files": [
         "%LOCALAPPDATA%\\Programs\\AlethicTools\\tailscale\\tsnet-socks.exe"
@@ -164,7 +164,7 @@
       "path_append": [
         "%LOCALAPPDATA%\\Programs\\AlethicTools\\tailscale"
       ],
-      "notes": "非官网下载件：仓库内 go build 产出（源码 tsnet-socks/main.go + go.mod，基于 tailscale.com v1.102.4 的 tsnet 用户态协议栈 + armon/go-socks5；构建命令：cd tsnet-socks && CGO_ENABLED=0 go build -ldflags=\"-s -w\" -o tsnet-socks.exe .），把单个 tsnet-socks.exe（22,582,272 bytes）打成 zip 根层平铺包。相比 stock tailscaled 双 exe 方案：免管理员、免 TUN 驱动、免命名管道，节点 ephemeral（服务端 30min 无活动自动蒸发），拉起后输出 READY <tailnet-ip> 并以 SOCKS5 127.0.0.1:1055 供 curl 走代理上传。组件 id 与 target_dir 保持 tailscale 不变（kit 侧 exam_server.py 以 tailscale_dir 约定找 exe）。二进制无 --version/自检旗标——裸跑固定输出 FAIL usage 行并以 rc=2 退出（设计如此，入网必须带 -control-url/-auth-key），故不配 post_install_check，只以 verify_files 落盘校验 + verify_cmds（where，走 PATH）探测。zip 哈希自算；zip 内 exe 与 go build 原件逐字节一致（SHA256 比对），裸跑实测输出 FAIL usage、rc=2。重制步骤见 COMPONENTS.md §7 与 build_installer.py DOWNLOAD_HINTS。"
+      "notes": "非官网下载件：仓库内 用 Go 1.26.6 构建，源码及依赖锁定见 tsnet-socks/main.go、go.mod、go.sum，构建使用 -mod=readonly -trimpath -buildvcs=false 和 -ldflags=\"-s -w\"。zip 根目录平铺 tsnet-socks.exe（22,490,112 bytes）、THIRD-PARTY-NOTICES.txt、BUILD-PROVENANCE.txt，安装时一起解压。相比 stock tailscaled 双 exe 方案：免管理员、免 TUN 驱动、免命名管道，节点 ephemeral（服务端 30min 无活动自动蒸发），拉起后输出 READY <tailnet-ip> 并以 SOCKS5 127.0.0.1:1055 供 curl 走代理上传。组件 id 与 target_dir 保持 tailscale 不变（kit 侧 exam_server.py 以 tailscale_dir 约定找 exe）。二进制无 --version/自检旗标——裸跑固定输出 FAIL usage 行并以 rc=2 退出（设计如此，入网必须带 -control-url/-auth-key），故不配 post_install_check，只以 verify_files 落盘校验 + verify_cmds（where，走 PATH）探测。zip 哈希自算，新旧 EXE 的工具链和 37 个链接模块一致。裸跑实测输出 FAIL control-url and auth-key are required，rc=2。重制步骤见 COMPONENTS.md §7。"
     }
   },
   "install_order": [

@@ -4,7 +4,7 @@
 `installer/payload_cache/`（该目录不入库，见 .gitignore），
 全部哈希为自算 SHA256，其中 Node.js / opencode 已与官方发布哈希交叉比对一致。
 
-payload_cache 总体积 337,369,009 bytes ≈ 337 MB（7 个文件，2026-09-30 追加 tsnet-socks.zip），
+payload_cache 总体积 337,388,017 bytes ≈ 337 MB（7 个文件，2026-12-24 重制 tsnet-socks.zip），
 单 EXE 体积相应上浮（最新实测见 installer_README.md「打包」一节）。
 
 ---
@@ -186,16 +186,17 @@ Web UI（官方文档 opencode.ai/docs/web/ + /docs/cli/）：
   终端 → 设置 → 启动 → 默认配置文件 里选择。Win10 / 无终端机器写 fragment
   失败属常态，该步骤任何异常只记日志不中断安装。
 
-## 7. Tailscale 组网通道：tsnet-socks（2026-09-30 追加，仓库自建件）
+## 7. Tailscale 组网通道：tsnet-socks（2026-12-24 重制）
 
 | 项 | 值 |
 |---|---|
-| 性质 | **非官网下载件**——仓库内 `go build` 产出。源码：`tsnet-socks/main.go` + `go.mod`（模块 `alethic/tsnet-socks`），依赖 `tailscale.com v1.102.4` 的 **tsnet 用户态协议栈** + `github.com/armon/go-socks5`，Go 1.26.6 |
-| 构建命令 | `cd tsnet-socks && CGO_ENABLED=0 go build -ldflags="-s -w" -o tsnet-socks.exe .` |
-| 文件名 | tsnet-socks.zip（zip 根层**恰好一个文件** `tsnet-socks.exe`，无子目录） |
-| 大小 | 8,656,141 bytes（zip）；zip 内 exe 22,582,272 bytes |
-| SHA256 | zip：`8ffb36476db3814cf781ad2121f951eb9dcd52789460d287172357bb23053442`；zip 内 exe：`66704076f24f7245e8b07535ded8d6fc9a6b60c6858e4ed2942d5328665fd805`（均自算） |
-| 验证方式 | zip 内 exe 与 `go build` 原件逐字节一致（SHA256 比对）✅；zip `testzip` CRC 自检通过 ✅；裸跑 `tsnet-socks.exe` → 输出 `FAIL control-url and auth-key are required`、rc=2（设计行为：无入网参数即拒跑，不触网）✅ |
+| 性质 | **非官网下载件**——仓库内 `go build` 产出。源码和依赖锁定文件为 `tsnet-socks/main.go`、`go.mod`、`go.sum`（模块 `alethic/tsnet-socks`），依赖 `tailscale.com v1.102.4` 的 **tsnet 用户态协议栈** + `github.com/armon/go-socks5`，Go 1.26.6 |
+| 构建目标 | Go 1.26.6，`GOOS=windows`、`GOARCH=amd64`、`GOAMD64=v1`、`CGO_ENABLED=0`，使用 `-trimpath -buildvcs=false` |
+| 文件名 | `tsnet-socks.zip`，根目录包含 `tsnet-socks.exe`、`THIRD-PARTY-NOTICES.txt`、`BUILD-PROVENANCE.txt` |
+| 大小 | 8,675,149 bytes（ZIP），22,490,112 bytes（EXE） |
+| ZIP SHA256 | `5371e300f1d353c8474a7baf5feb5202bb9e14b5a2625baf5ee6a52b36675e1e` |
+| EXE SHA256 | `6894f4365f3f2b6703dd51565cbf7b3158f7f1a9c4240c22293b8d054636aab6` |
+| 验证方式 | `go mod verify`、ZIP CRC 与内容字节校验通过。旧件和重制件的 Go 版本、目标、37 个链接模块的版本和 `h1` 一致。两处独立源码路径重建的 EXE SHA256 相同。未传入入网参数时两版都输出 `FAIL control-url and auth-key are required`，退出码为 2。 |
 
 为什么不用 stock tailscaled（方案变更记录）：
 
@@ -207,13 +208,32 @@ Web UI（官方文档 opencode.ai/docs/web/ + /docs/cli/）：
   `%LOCALAPPDATA%\Programs\AlethicTools\tailscale`——kit 侧 exam_server.py 以
   `tailscale_dir` 约定找 exe，保持不变避免连锁改动。
 - 旧官方 MSI 下载/解包流程作废（`tailscale-setup-1.102.4-amd64.msi` 不再进安装包），
-  重制只需在仓库里重新 go build 再打 zip。
+  仓库自建的 EXE、第三方许可和来源记录随安装器一起分发。
 
-重制步骤（即 build_installer.py DOWNLOAD_HINTS 的展开）：
+在独立目录用 Go 1.26.6 和锁定的缓存模块重制。将 `tsnet-socks/` 下三个 Git 源文件复制到工作目录，并在该目录执行以下 PowerShell 命令。
 
-1. `cd tsnet-socks && CGO_ENABLED=0 go build -ldflags="-s -w" -o tsnet-socks.exe .`
-2. 把 `tsnet-socks.exe` 单文件平铺打进 zip 根层 → `payload_cache/tsnet-socks.zip`，
-   自算 SHA256 回填 components_spec.json（组件 `tailscale`）。
+```powershell
+$env:GOTOOLCHAIN = 'local'
+$env:GOPROXY = 'off'
+$env:GOSUMDB = 'off'
+$env:GOOS = 'windows'
+$env:GOARCH = 'amd64'
+$env:GOAMD64 = 'v1'
+$env:CGO_ENABLED = '0'
+go version
+go mod verify
+go build -mod=readonly -trimpath -buildvcs=false -ldflags='-s -w' -o tsnet-socks.exe .
+go version -m tsnet-socks.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath tsnet-socks.exe
+```
+
+`-trimpath` 移除构建主机的源码和模块缓存绝对路径，`-buildvcs=false` 去掉本地 VCS 构建标记。
+保存 `go version -m` 输出与三个源文件的 Git blob SHA256，并核对旧构建的模块版本和校验和。
+`THIRD-PARTY-NOTICES.txt` 收集 Go 运行时、链接模块的许可证、通知和专利声明，以及嵌入 Web 资产的 React、classnames 与 Inter 许可。
+随附的 `BUILD-PROVENANCE.txt` 列出源码提交、EXE 摘要、通知摘要和所有链接模块，便于离线复核。
+
+将三份文件按 EXE、通知、来源记录的顺序打入 ZIP 根目录。当前 ZIP 使用 Deflate 级别 9 和固定的 `1980-01-01 00:00:00` 条目时间。
+复核 ZIP 摘要后再放入发布构建的 `payload_cache/tsnet-socks.zip`，有意替换时同步更新 `components_spec.json` 中的字节数和 SHA256。
 
 部署与用途：
 
