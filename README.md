@@ -7,6 +7,12 @@ Alethic Insight 招新机试的 **Windows 考生端、会话清洗器与离线�
 - 本仓权威来源：<https://github.com/CUMT-Alethic-Insight-Lab/recruitment-exam-kit>。
 - 服务端与 HTTP 契约权威来源：[recruitment-exam-platform](https://github.com/CUMT-Alethic-Insight-Lab/recruitment-exam-platform)。
 
+## 2026.12.24-1 升级说明
+
+清洗后先核对每题预览与附件，再确认交卷。后台只补传已确认的内容。更换预览或附件后，旧页面的确认会失效。旧版没有确认标记的待传件需重新预览确认。请先关闭旧服务再升级，刷新所有旧页面。升级前备份考试目录，修复安装后核对原考试地址、届次和上传模式。
+
+本机页面和本机服务需一起更新。确认请求带有本次预览的版本，旧页面收到变更提示时需重新核对。考试平台的上传接口保持原有契约。版本以源码和安装包各自的 `KIT_VERSION` 为准。平台通知由考试服务维护者在验证分发包后单独发布。
+
 ## 职责与边界
 
 | 目录 / 文件 | 职责 |
@@ -33,7 +39,7 @@ AI 工具和离线组件是第三方软件，不由本项目维护。
 
 ## 平台 API 与版本兼容
 
-本次迁移不改变运行协议或 `KIT_VERSION`：基线为平台仓提交
+历史分仓时的兼容基线为平台仓提交
 [`c97b980d75c2eeb730c4ca68f240b9ca2b253a00`](https://github.com/CUMT-Alethic-Insight-Lab/alethicinsight-platform/commit/c97b980d75c2eeb730c4ca68f240b9ca2b253a00)
 中的 `exam_kit/`，客户端版本为 `2026.10.13-1`。这是迁移兼容基线，**不是对所有后续平台版本的兼容承诺**；目前没有独立的 API 语义版本协商机制。
 
@@ -77,8 +83,7 @@ python build_installer.py             # 校验、组装、打包、自检
 ```
 
 正式产物是 `installer/dist/招新考试系统-安装程序.exe`。构建脚本会拒绝缺失或摘要不匹配的缓存；不要绕过校验。
-如需重制 P2P 组件，在 `tsnet-socks/` 按其 `go.mod` 的 Go 版本运行
-`CGO_ENABLED=0 go build -ldflags="-s -w" -o tsnet-socks.exe .`（Git Bash），再按 COMPONENTS.md 组装缓存 zip。
+重制 P2P 组件时，按 [组件清单第 7 节](installer/COMPONENTS.md)固定工具链、去除构建路径，并将来源记录和许可通知一起装入 ZIP。
 `build_package.ps1` 是旧式 embeddable Python zip 打包入口，不是完整离线安装器；正式发布使用上述 installer 流程。
 
 发布由维护者显式执行，本仓迁移不触发发布或部署：

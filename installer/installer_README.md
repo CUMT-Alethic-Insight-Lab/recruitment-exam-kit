@@ -3,6 +3,10 @@
 一键安装器主程序：tkinter 向导 GUI，纯 Python 标准库 + Win32（ctypes/winreg），
 目标机 Win10 全程 0 网络、0 PowerShell 依赖（子进程只允许 cmd.exe / 直接 exe）。
 
+## 2026.12.24-1 修复安装
+
+安装向导在覆盖程序前检查旧配置。升级会保留原有考试地址、届次、上传模式和工作目录，作答工具以向导选择为准。旧数据缺配置或上传地址无效时先恢复原配置。测试时使用独立目录与合成记录，逐项执行[沙箱清单](SANDBOX_CHECKLIST.md)。下文早期版本测试数字仅作历史参考。
+
 ## 文件清单与本目录归属
 
 | 文件 | 归属 | 说明 |
@@ -69,7 +73,7 @@ pip install pyinstaller
 ::    payload\ 下放 payload_cache 的 7 个组件包
 :: 2)
 pyinstaller installer.spec --noconfirm
-:: 产物 dist\招新考试系统-安装程序.exe（onefile，约 222MB）
+:: 产物 dist\招新考试系统-安装程序.exe（onefile，大小与摘要以本次构建为准）
 ```
 
 日常构建请直接用上一节的 `python build_installer.py`（含哈希校验与自检）。
@@ -95,9 +99,9 @@ python build_installer.py
 
 | 项 | 值 |
 |---|---|
-| exe 体积 | 233,052,127 bytes（222.3 MB） |
+| 早期版本 exe 体积 | 233,052,127 bytes（222.3 MB），不作为新版验收值 |
 | PyInstaller 耗时 | 约 16 秒（离线包原样进 CArchive，不重新压缩，无 onefile 超限问题） |
-| exe 启动自解压 | 先解 222MB 到 `%TEMP%\_MEIxxxx` 再进向导，**首次启动需等十几秒**，属预期 |
+| exe 启动自解压 | 先解包到 `%TEMP%\_MEIxxxx` 再进向导，**首次启动需等十几秒**，属预期 |
 
 选项：`--kit-only` 只校验+组装 payload/；`--no-kit` 跳过组装直接重打包
 （payload/ 已在位时用，例如仅改了 installer_app.py 不涉及 kit/config）。
