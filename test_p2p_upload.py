@@ -108,7 +108,7 @@ class _P2PTestBase(unittest.TestCase):
 
         def fake_curl_exec(argv, input_data=None, timeout=60):
             self.curl_calls.append(list(argv))
-            return 200, b"{}"
+            return 200, b'{"id":"cloud-ses-1","campaign_id":"2026autumn","status":"uploaded"}'
 
         es._curl_exec = fake_curl_exec
 
