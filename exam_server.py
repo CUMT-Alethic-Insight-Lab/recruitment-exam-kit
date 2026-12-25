@@ -49,6 +49,7 @@ import zipfile
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NamedTuple
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -66,7 +67,7 @@ EXPORT_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 手动提供的会话导出文件�
 # 机试包自身版本（OTA 检测用）：格式 YYYY.M.D-N，与云端
 # recruitment-exam-platform/server/static/kit-version.json 的 version 按 int 元组比较。发新安装包时
 # 同步抬高这里与 kit-version.json（步骤见 README「构建与安装包发布」段）。
-KIT_VERSION = "2026.12.24-1"
+KIT_VERSION = "2026.12.25-1"
 
 DEFAULT_CONFIG = {
     "cloud_base": "https://alethicinsight.com/recruitment",
@@ -363,7 +364,7 @@ def _curl_exec(argv: list[str], input_data: bytes | None = None,
         code = int(proc.stdout.decode().strip() or 0) if proc.stdout.strip() else 0
         body = b""
         if os.path.isfile(tmp):
-            body = open(tmp, "rb").read()
+            body = Path(tmp).read_bytes()
         if proc.returncode != 0 or code == 0:
             err = (proc.stderr or b"").decode("utf-8", "replace").strip()
             raise CloudError(f"无法连接云端（{argv[-1]}）：{err or 'curl 执行失败'}")
@@ -423,13 +424,49 @@ def _parse_cloud_error(status: int, raw: bytes) -> CloudError:
     return CloudError(message, status=status, detail=detail)
 
 
+class _AttachmentError(CloudError):
+    def __init__(self):
+        super().__init__("所选附件缺失、不可读或与原选择不符。已暂停发送，请重新选择附件或明确移除后再确认。",
+                         status=409, friendly=True)
+
+
+class _Attachment(NamedTuple):
+    name: str
+    data: bytes
+
+    def read_bytes(self) -> bytes:
+        return self.data
+
+
+def _checked_attachment(record: dict) -> _Attachment | None:
+    """只发送实际校验过的字节。旧记录无摘要时不能以当前磁盘内容代替考生的选择。"""
+    if record.get("attachment_changing"):
+        raise _AttachmentError()
+    if not record.get("attachment_name"):
+        if record.get("attachment_sha256"):
+            raise _AttachmentError()
+        return None
+    if not record.get("student_id") or not record.get("attachment_sha256"):
+        raise _AttachmentError()
+    path = PENDING_DIR / f"attachment_{record['student_id']}.zip"
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(ATTACHMENT_MAX_BYTES + 1)
+    except OSError:
+        raise _AttachmentError() from None
+    if (not data or len(data) > ATTACHMENT_MAX_BYTES
+            or hashlib.sha256(data).hexdigest() != record["attachment_sha256"]):
+        raise _AttachmentError()
+    return _Attachment(path.name, data)
+
+
 def cloud_request(cfg: dict, method: str, path: str, body: dict | None = None,
                   session_token: str | None = None,
                   bearer: str | None = None,
                   multipart_fields: dict | None = None,
-                  multipart_files: list[tuple[str, Path]] | None = None):
+                  multipart_files: list[tuple[str, Path | _Attachment]] | None = None):
     """JSON/GET 之外的可选 multipart 模式：传 multipart_fields / multipart_files
-    （files 为 (字段名, 文件路径)）即按 multipart/form-data 发送（自有项目直交用，
+    （files 为 (字段名, 文件路径或已校验的附件)）即按 multipart/form-data 发送（自有项目直交用，
     附件可达 50MB，故超时口径与交卷上传一致，至少 300s）。"""
     url = f"{cfg['cloud_base']}{path}"
     is_multipart = multipart_fields is not None or multipart_files is not None
@@ -457,14 +494,8 @@ def cloud_request(cfg: dict, method: str, path: str, body: dict | None = None,
             argv += ["-H", f"Authorization: Bearer {bearer}"]
         argv += ["-H", "Accept: application/json"]
         payload = None
-        if is_multipart:
-            for name, value in (multipart_fields or {}).items():
-                argv += ["-F", f"{name}={value}"]
-            for name, fpath in (multipart_files or []):
-                argv += ["-F", f"{name}=@{fpath};type=application/octet-stream"]
-            argv += ["-X", method, url]
-        elif data is not None:
-            argv += ["-H", "Content-Type: application/json", "-X", method,
+        if data is not None:
+            argv += ["-H", f"Content-Type: {content_type}", "-X", method,
                      "--data-binary", "@-", url]
             payload = data
         else:
@@ -510,8 +541,8 @@ def load_cleaner():
     return None
 
 
-def build_multipart(fields: dict, files: list[tuple[str, Path]]) -> tuple[bytes, str]:
-    """手卷 multipart/form-data。files 为 (字段名, 文件路径)。
+def build_multipart(fields: dict, files: list[tuple[str, Path | _Attachment]]) -> tuple[bytes, str]:
+    """手卷 multipart/form-data。files 为 (字段名, 文件路径或已校验的附件)。
     返回 (请求体字节, Content-Type 头)。"""
     boundary = f"----AlethicExam{uuid.uuid4().hex}"
     parts: list[bytes] = []
@@ -531,17 +562,102 @@ def build_multipart(fields: dict, files: list[tuple[str, Path]]) -> tuple[bytes,
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
+class _PendingSync(CloudError):
+    """热备已暂存，尚无正式回执。"""
+
+
+class _Voided(CloudError):
+    """已核实会话作废，停止本会话补传。"""
+
+
+def _has_slot(receipt: dict, meta: dict) -> bool:
+    slots = receipt.get("received_slots")
+    return (isinstance(slots, list) and all(type(i) is int for i in slots)
+            and meta.get("slot_index", -1) in slots)
+
+
+def _check_upload_response(code: int, raw: bytes, cfg: dict, meta: dict) -> None:
+    if code == 409:
+        error = _parse_cloud_error(code, raw)
+        data = error.detail
+        if not isinstance(data, dict) or data.get("code") != "already_uploaded":
+            raise error
+        # 旧版仅在通过会话凭证校验且本次 POST 的槽位已登记时返回此冲突。
+        if data.keys() <= {"code", "message"}:
+            return
+    elif code in (200, 202):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+    else:
+        raise _parse_cloud_error(code, raw)
+    if isinstance(data, dict):
+        sid = data.get("session_id", data.get("id"))
+        if (sid == meta["session_id"] and data.get("id", sid) == sid
+                and data.get("campaign_id") == cfg["campaign_id"]
+                and ("slot" not in data or data["slot"] == meta.get("slot_index", -1))):
+            if code == 202 and data.get("status") == "pending_sync":
+                raise _PendingSync("热备已暂存，等待正式收件。", status=202, friendly=True)
+            if code == 409 and data.get("status") == "uploaded" and _has_slot(data, meta):
+                return
+            # 旧版 200 ExamSessionOut 没有 received_slots，仅确认本次 POST。
+            if code == 200 and data.get("status") == "uploaded" and (
+                    _has_slot(data, meta) or ("received_slots" not in data and "id" in data
+                                             and "session_id" not in data)):
+                return
+    raise CloudError("尚未取得本题的正式回执，已保留本地作答，请稍后重试。", friendly=True)
+
+
+def _check_staged_receipt(cfg: dict, meta: dict) -> bool:
+    cid, sid = cfg["campaign_id"], meta["session_id"]
+    try:
+        code, data = cloud_request(cfg, "GET", f"/api/campaigns/{cid}/sessions/{sid}/receipt",
+                                   session_token=meta["session_token"])
+    except CloudError as exc:
+        if exc.status in (404, 405):  # 旧版服务没有对账接口，依靠原 POST 的幂等检查
+            return False
+        raise
+    except ValueError:
+        raise CloudError("无法读取正式回执") from None
+    if (code != 200 or not isinstance(data, dict) or data.get("campaign_id") != cid
+            or data.get("session_id") != sid or data.get("status") not in ("voided", "draft", "uploaded")):
+        raise CloudError("回执与本次考试不匹配")
+    if data["status"] == "voided":
+        raise _Voided("本次考试已作废，请重新领题。", friendly=True)
+    return data["status"] == "uploaded" and _has_slot(data, meta)
+
+
 def upload_session(cfg: dict, meta: dict) -> None:
     """上传一个清洗后的交卷。upload_mode=lan 时分流到局域网接收机（文件不走公网，
-    云端只收轻量标记）；cloud 模式下先试 P2P 直连（tailnet 内的实验室接收机，
+    云端只收轻量标记）；cloud 多题固定直传，单题先试 P2P 直连（tailnet 内的实验室接收机，
     见 _P2P），不可用再直传云端。成功（含 409 already_uploaded 幂等）直接返回；
     401/4xx/5xx/网络错误抛 CloudError。"""
-    if cfg.get("upload_mode") == "lan":
+    if meta.get("campaign_id", cfg["campaign_id"]) != cfg["campaign_id"]:
+        raise CloudError("本地记录与当前考试批次不同，暂不补传。", friendly=True)
+    staged = bool(meta.get("pending_sync"))
+    if staged:
+        if _check_staged_receipt(cfg, meta):
+            return
+        if cfg.get("upload_mode") == "lan":
+            raise _PendingSync("考场已改用局域网，等待原云端交卷回执。", status=202, friendly=True)
+    elif cfg.get("upload_mode") == "lan":
         return upload_session_lan(cfg, meta)
-    p2p_cfg = _P2P.effective_cfg(cfg)
+    try:
+        attachment = _checked_attachment(meta)
+    except _AttachmentError:
+        if meta.get("pending_sync"):
+            # 保留暂存记录和查询资格。缺失的本地附件不能覆盖热备副本。
+            raise _PendingSync("附件不可用，暂停重发并等待正式收件。", status=202, friendly=True)
+        raise
+    # 主库目前仅按整卷标记 LAN。多题在 cloud 模式下统一使用已配置的云端，
+    # 避免前题走接收机、后题回退云端时评审无法定位全部材料。
+    p2p_cfg = None
+    if not staged and meta.get("slot_index") is None:
+        p2p_cfg = _P2P.effective_cfg(cfg)
     if p2p_cfg is not None:
         try:
-            upload_session_lan(p2p_cfg, meta)
+            _send_session_lan(p2p_cfg, meta, attachment)
             return
         except CloudError as exc:
             # tailnet 链路中途失败：文件仍在本机 pending_upload，回退云端直传，
@@ -559,10 +675,8 @@ def upload_session(cfg: dict, meta: dict) -> None:
     if repo_url:
         fields["repo_url"] = repo_url
     files = [("cleaned", cleaned)]
-    if meta.get("attachment_name"):
-        att = PENDING_DIR / f"attachment_{meta['student_id']}.zip"
-        if att.exists():
-            files.append(("attachment", att))
+    if attachment:
+        files.append(("attachment", attachment))
     body, content_type = build_multipart(fields, files)
     url = f"{cfg['cloud_base']}/api/campaigns/{cfg['campaign_id']}/sessions"
     # 上传用独立的长超时：几 MB 的清洗件在慢上行的家用宽带上远超 10s 的
@@ -576,50 +690,26 @@ def upload_session(cfg: dict, meta: dict) -> None:
                 "你的作答已安全保存在本机 pending_upload 文件夹，不会丢失；"
                 "请联系组织者处理。", status=0, friendly=True)
         argv = [exe, "-H", f"X-Session-Token: {meta['session_token']}",
-                "-H", "Accept: application/json"]
-        for name, value in fields.items():
-            argv += ["-F", f"{name}={value}"]
-        for name, path in files:
-            argv += ["-F", f"{name}=@{path};type=application/octet-stream"]
-        argv.append(url)
+                "-H", "Accept: application/json", "-H", "X-Submission-Receipt: 1"]
+        # 与 urllib 共用已校验的请求体，避免 curl 按文件名重读被替换的 ZIP。
+        argv += ["-H", f"Content-Type: {content_type}", "--data-binary", "@-", url]
         if _is_cf_fronted(url):  # CF 前置：退避重试，绝不回退 urllib
-            code, raw = _curl_exec_cf(argv, timeout=upload_timeout, url=url)
+            code, raw = _curl_exec_cf(argv, input_data=body, timeout=upload_timeout, url=url)
         else:
-            code, raw = _curl_exec(argv, timeout=upload_timeout)
-        if 200 <= code < 300:
-            return
-        err = _parse_cloud_error(code, raw)
-        if code == 409 and isinstance(err.detail, dict) \
-                and err.detail.get("code") == "already_uploaded":
-            return  # 幂等：云端已有该会话，视为成功
-        raise err from None
+            code, raw = _curl_exec(argv, input_data=body, timeout=upload_timeout)
+        return _check_upload_response(code, raw, cfg, meta)
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": content_type,
         "Accept": "application/json",
         "X-Session-Token": str(meta["session_token"]),
+        "X-Submission-Receipt": "1",
     })
     try:
         with urllib.request.urlopen(req, timeout=upload_timeout) as resp:
-            resp.read()
-            return
+            return _check_upload_response(resp.status, resp.read(), cfg, meta)
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        exc.close()
-        try:
-            payload = json.loads(raw)
-        except ValueError:
-            payload = None
-        detail = payload.get("detail") if isinstance(payload, dict) else None
-        if exc.status == 409 and isinstance(detail, dict) \
-                and detail.get("code") == "already_uploaded":
-            return  # 幂等：云端已有该会话，视为成功
-        if isinstance(detail, dict):
-            message = detail.get("message", str(detail))
-        elif detail:
-            message = str(detail)
-        else:
-            message = f"云端返回错误（HTTP {exc.code}）"
-        raise CloudError(message, status=exc.code, detail=detail) from None
+        with exc:
+            return _check_upload_response(exc.code, exc.read(), cfg, meta)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise CloudError(f"无法连接云端（{cfg['cloud_base']}）：{exc}") from None
 
@@ -682,6 +772,10 @@ def upload_session_lan(cfg: dict, meta: dict) -> None:
     """交卷分流：文件传局域网接收机，云端只收轻量「已交卷」标记（不带文件）。
     顺序：先收齐文件再标云端——中途失败留在 pending_upload 补传，重传幂等
     （接收机覆盖写，云端标记 409 already_uploaded 视为成功）。"""
+    return _send_session_lan(cfg, meta, _checked_attachment(meta))
+
+
+def _send_session_lan(cfg: dict, meta: dict, attachment: _Attachment | None) -> None:
     base = str(cfg.get("lan_receiver_base") or "").strip()
     if not base:
         raise CloudError("config.json 的 upload_mode=lan 但未配置 lan_receiver_base，"
@@ -709,16 +803,16 @@ def upload_session_lan(cfg: dict, meta: dict) -> None:
     uploads.append((f"cleaned_jsonl{suffix}", PENDING_DIR / meta["cleaned_jsonl"]))
     if meta.get("cleaned_md"):
         uploads.append((f"cleaned_md{suffix}", PENDING_DIR / meta["cleaned_md"]))
-    if meta.get("attachment_name") and (slot_index in (None, 0) or meta.get("confirmation_batch")):
-        uploads.append(("attachment",
-                        PENDING_DIR / f"attachment_{meta['student_id']}.zip"))
     for kind, path in uploads:
         if not path.exists():
             if kind.startswith("cleaned_jsonl"):
                 raise CloudError(f"清洗文件缺失：{path.name}")
-            continue  # md / 附件缺失不算错（与云端上传口径一致）
+            continue  # 可选 Markdown
         lan_http(base, "POST", f"{api}/file/{kind}", data=path.read_bytes(),
                  headers={"X-Filename": path.name}, timeout=300, socks5=socks5)
+    if attachment:
+        lan_http(base, "POST", f"{api}/file/attachment", data=attachment.data,
+                 headers={"X-Filename": attachment.name}, timeout=300, socks5=socks5)
     lan_http(base, "POST", f"{api}/done",
              data=json.dumps({"repo_url": repo_url}).encode("utf-8"),
              headers={"Content-Type": "application/json"}, timeout=timeout,
@@ -997,7 +1091,8 @@ def load_meta(base: str) -> dict | None:
 
 def _may_retry_upload(meta: dict) -> bool:
     # 旧版本没有确认标记，无法区分预览草稿与上传失败件，必须重新确认。
-    if not isinstance(meta, dict) or meta.get("upload_confirmed") is not True or meta.get("uploaded"):
+    if (not isinstance(meta, dict) or meta.get("upload_confirmed") is not True
+            or meta.get("uploaded") or meta.get("voided")):
         return False
     batch = meta.get("confirmation_batch")
     return not batch or (re.fullmatch(r"[0-9a-f]{32}", str(batch)) is not None
@@ -1027,37 +1122,98 @@ def _revoke_attachment_confirmations(state: dict) -> None:
             save_meta(base, meta)
 
 
+def _mark_received(base: str, meta: dict) -> None:
+    meta.pop("pending_sync", None)
+    meta["uploaded"] = True
+    save_meta(base, meta)
+
+
+def _upload_one(cfg: dict, base: str, meta: dict) -> None:
+    try:
+        upload_session(cfg, meta)
+    except _PendingSync:
+        meta.update(pending_sync=True, uploaded=False)
+        save_meta(base, meta)
+        raise
+    _mark_received(base, meta)
+
+
+def _void_session(state: dict, sid: str) -> None:
+    # 明确作废才停止重试。保留清洗件及原有确认记录供核查。
+    for base, meta in _retryable_uploads():
+        if meta.get("session_id") == sid:
+            meta.update(voided=True, pending_sync=False)
+            save_meta(base, meta)
+    state["submissions"] = {k: v for k, v in (state.get("submissions") or {}).items()
+                            if v.get("session_id") != sid}
+    if state.get("session_id") == sid:
+        _clear_exam_fields(state)
+        state.update(stage="logged_in", uploaded=False)
+
+
+def _update_staged_state(state: dict, entries: list[tuple[int, str, dict]]) -> None:
+    staged = [str(i + 1) for i, _, m in entries if m.get("pending_sync")]
+    failed = [str(i + 1) for i, _, m in entries if not m.get("uploaded") and not m.get("pending_sync")]
+    if staged:
+        message = f"第 {'、'.join(staged)} 题已由热备暂存，等待正式收件。"
+        if failed:
+            message += f"第 {'、'.join(failed)} 题尚未上传成功。"
+        state.update(stage="finished", uploaded=False, upload_pending=True,
+                     pending_sync=True, upload_error=message + "请保留本机文件，系统会自动核对并补传。")
+    elif state.pop("pending_sync", None) and failed:
+        state["upload_error"] = f"第 {'、'.join(failed)} 题尚未上传成功，请重试。"
+
+
+def _pause_attachment_upload(record: dict) -> None:
+    # 同一会话的其他题也停止补传，避免只发正文。换过登录后不覆盖当前界面。
+    for base, meta in _retryable_uploads():
+        if (meta.get("student_id") == record.get("student_id")
+                and meta.get("session_id") == record.get("session_id")
+                and not meta.get("pending_sync")):
+            meta["upload_confirmed"] = False
+            save_meta(base, meta)
+    state = load_state()
+    if (state.get("student_id") == record.get("student_id")
+            and state.get("session_id") == record.get("session_id")):
+        state["attachment_problem"] = str(_AttachmentError())
+        save_state(state)
+
+
 def retry_pending_uploads(cfg: dict | None = None) -> None:
     """仅补传已经确认、尚未上传的交卷（每项间隔 1s）。"""
     cfg = cfg or load_config()
-    for base, meta in _retryable_uploads():
+    # 先处理带附件的题。即使文件名排序有变化，坏附件也必须阻止同会话的其他题。
+    blocked = set()
+    for base, meta in sorted(_retryable_uploads(), key=lambda pair: not pair[1].get("attachment_name")):
+        key = (meta.get("student_id"), meta.get("session_id"))
+        if key in blocked:
+            continue
         try:
-            upload_session(cfg, meta)
+            _upload_one(cfg, base, meta)
+        except _Voided:
+            blocked.add(key)
+            state = load_state()
+            _void_session(state, meta["session_id"])
+            save_state(state)
+        except _PendingSync:
+            pass
+        except _AttachmentError:
+            blocked.add(key)
+            _pause_attachment_upload(meta)
+            continue
         except CloudError as exc:
             print(f"[exam_server] 自动补传失败 {base}: {exc}")
         else:
-            meta["uploaded"] = True
-            try:
-                save_meta(base, meta)
-            except OSError:
-                pass
             print(f"[exam_server] 自动补传成功 {base}")
-            state = load_state()
-            if _slot_count(state) <= 1 \
-                    and state.get("pending_base") == base \
-                    and not state.get("uploaded"):
-                _advance_after_upload(state, meta)
-                save_state(state)
         time.sleep(1)
-    # 多题考试：已登记槽位全部传完后收敛到完成页
     state = load_state()
-    slots = state.get("slots") or {}
-    if _slot_count(state) > 1 and slots and not state.get("uploaded"):
-        metas = [load_meta(str(info["base"]))
-                 for info in slots.values()
-                 if isinstance(info, dict) and info.get("base")]
-        if metas and all(m is not None and m.get("uploaded") for m in metas):
-            _advance_after_upload(state, metas[-1])
+    if not state.get("uploaded"):
+        entries = _submission_entries(state)
+        if _all_received(state, entries):
+            _advance_after_upload(state, entries[-1][2])
+            save_state(state)
+        elif state.get("pending_sync") or any(m.get("pending_sync") for _, _, m in entries):
+            _update_staged_state(state, entries)
             save_state(state)
 
 
@@ -2096,15 +2252,35 @@ def _submission_entries(state: dict) -> list[tuple[int, str, dict]]:
     return entries
 
 
+def _all_received(state: dict, entries: list[tuple[int, str, dict]]) -> bool:
+    expected = _registered_slot_bases(state) if _slot_count(state) > 1 else {state.get("pending_base")}
+    return (bool(entries) and {base for _, base, _ in entries} == expected
+            and all(m.get("uploaded") and m.get("session_id") == state.get("session_id")
+                    and (_slot_count(state) == 1 or m.get("slot_index") == i)
+                    for i, _, m in entries))
+
+
 _UPLOAD_REVISION_CHANGED = "清洗结果或附件已变更。请刷新页面，重新核对预览和附件后再确认上传。"
 _ATTACHMENT_ALREADY_SUBMITTED = "本次交卷已有题目上传成功。为保持已提交的材料一致，附件无法更换或移除。"
+
+
+def _attachment_locked(state: dict) -> bool:
+    entries = _submission_entries(state)
+    # 已交任一题后通常不可修改。若附件所在题未成功，仍可修复它再确认。
+    if any(meta.get("uploaded") and meta.get("attachment_name") for _, _, meta in entries):
+        return True
+    return (any(meta.get("uploaded") for _, _, meta in entries)
+            and not (state.get("attachment_problem")
+                     and any(meta.get("confirmation_batch") and meta.get("attachment_name")
+                             for _, _, meta in entries)))
 
 
 def _upload_revision(state: dict) -> str:
     if not state.get("session_id"):
         return ""
     snapshot = [state.get("student_id"), state["session_id"], state.get("questions"),
-                state.get("attachment_name"), state.get("attachment_revision"), state.get("attachment_changing"),
+                state.get("attachment_name"), state.get("attachment_sha256"),
+                state.get("attachment_revision"), state.get("attachment_changing"),
                 [(i, base, meta.get("preview_revision"))
                  for i, base, meta in _submission_entries(state)]]
     return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode("utf-8")).hexdigest()
@@ -2131,11 +2307,12 @@ def _confirm_slot_entries(entries: list[tuple[int, str, dict]], state: dict, rep
             attachment_base = pending[0][0]
         elif not any(meta.get("uploaded") and meta.get("attachment_name") for _, _, meta in entries):
             attachment_base = next((base for base, meta in pending
-                                    if _may_retry_upload(meta) and meta.get("attachment_name")), None)
+                                    if meta.get("attachment_name")), pending[0][0])
     batch = uuid.uuid4().hex
     for base, meta in pending:
         meta.update(repo_url=repo_url, upload_confirmed=True, confirmation_batch=batch,
-                    attachment_name=state["attachment_name"] if base == attachment_base else "")
+                    attachment_name=state["attachment_name"] if base == attachment_base else "",
+                    attachment_sha256=state.get("attachment_sha256") if base == attachment_base else None)
         save_meta(base, meta)
     # 最后一笔持久化写入才允许 worker 补传整批；首次网络请求也在此之后。
     with _confirmation_batch_path(batch).open("xb"):
@@ -2150,18 +2327,21 @@ def _upload_slot_entries(entries: list[tuple[int, str, dict]], cfg: dict
     槽位走，避免 50MB 附件重复传输。返回 (失败题号列表, 最后一份成功的 meta)。"""
     failures: list[str] = []
     last_meta: dict | None = None
-    for i, base, meta in entries:
+    for i, base, meta in sorted(entries, key=lambda entry: not entry[2].get("attachment_name")):
         if meta.get("uploaded"):
             last_meta = last_meta or meta
             continue
         try:
-            upload_session(cfg, meta)
+            _upload_one(cfg, base, meta)
+        except (_Voided, _AttachmentError):
+            raise
+        except _PendingSync:
+            failures.append(str(i + 1))
+            continue
         except CloudError as exc:
             print(f"[exam_server] 第 {i + 1} 题上传失败: {exc}")
             failures.append(str(i + 1))
             continue
-        meta["uploaded"] = True
-        save_meta(base, meta)
         last_meta = meta
     return failures, last_meta
 
@@ -2207,9 +2387,10 @@ def merge_submissions(local: dict, server_subs: dict) -> dict:
 _EXAM_SESSION_KEYS = (
     "session_id", "session_token", "machine_id", "track", "track_name",
     "questions", "domain_tags", "track3_guide_text", "rerolls_left",
-    "self_selected", "pending_base", "uploaded", "upload_pending",
+    "self_selected", "pending_base", "uploaded", "upload_pending", "pending_sync",
     "upload_error", "agent_session_id", "export_method", "opened_at",
-    "finished_at", "repo_url", "attachment_name", "attachment_revision", "attachment_changing", "slots",
+    "finished_at", "repo_url", "attachment_name", "attachment_revision", "attachment_sha256",
+    "attachment_problem", "attachment_changing", "slots",
 )
 
 
@@ -2227,6 +2408,7 @@ def _advance_after_upload(state: dict, meta: dict | None = None) -> None:
     全部交完才进完成页（uploaded）；其它模式一锤定音进完成页。"""
     meta = meta or {}
     state["uploaded"] = True
+    state.pop("pending_sync", None)
     state.pop("upload_pending", None)
     state.pop("upload_error", None)
     if state.get("exam_mode") != "free_creation":
@@ -2408,6 +2590,7 @@ PAGE = """<!DOCTYPE html>
     <input type="file" id="project-attachment-file" accept=".zip"
            style="max-width:430px;font-size:15px;padding:8px">
     <span id="project-attachment-info" class="muted"></span>
+    <button id="project-attachment-del" class="secondary hidden" onclick="delAttachment()">移除附件</button>
   </div>
   <button class="big" id="project-submit-btn" style="background:#1e8449;max-width:430px"
           onclick="submitOwnProject()">提交自有项目，完成交卷</button>
@@ -2568,7 +2751,7 @@ PAGE = """<!DOCTYPE html>
     <p style="font-size:17px">你的作答记录已上传到云端，考试完成。</p>
   </div>
   <div id="done-pending" class="hidden">
-    <p style="font-size:18px">作答记录已保存到本机，但还没传到云端。</p>
+    <p id="pending-title" style="font-size:18px">作答记录已保存到本机，尚未完成交卷。</p>
     <div id="upload-err" class="failbox"><div class="msg" id="done-fail-msg"></div></div>
     <button id="retry-btn-done" class="big" onclick="retryUpload()">重试上传</button>
     <p class="muted">保持本页开着也会自动补传。</p>
@@ -2831,6 +3014,8 @@ function render() {
       unhide("done-success"); hide("done-pending");
     } else {
       hide("done-success"); unhide("done-pending");
+      document.getElementById("pending-title").textContent = state.pending_sync
+        ? "热备已暂存，等待同步。尚未完成交卷。" : "作答记录已保存到本机，尚未完成交卷。";
       document.getElementById("done-fail-msg").textContent =
         state.upload_error || "暂时没能上传到云端，请点下面的按钮重试。";
     }
@@ -3440,7 +3625,7 @@ function renderAttachment() {
   const info = document.getElementById("attachment-info");
   const del = document.getElementById("attachment-del");
   if (state.attachment_name) {
-    info.textContent = "已选附件：" + state.attachment_name;
+    info.textContent = "已选附件：" + state.attachment_name + " " + (state.attachment_problem || "");
     del.classList.remove("hidden");
   } else {
     info.textContent = "";
@@ -3466,6 +3651,8 @@ async function uploadAttachment() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || ("上传失败 HTTP " + res.status));
     state.attachment_name = data.attachment_name;
+    state.attachment_revision = data.attachment_revision;
+    state.attachment_problem = "";
     state.upload_revision = data.upload_revision;
     input.value = "";
     renderAttachment();
@@ -3480,6 +3667,9 @@ async function delAttachment() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || ("请求失败 HTTP " + res.status));
     state.attachment_name = "";
+    state.attachment_revision = data.attachment_revision;
+    state.attachment_problem = "";
+    renderProjectAttachment();
     state.upload_revision = data.upload_revision;
     renderAttachment();
     updateReviewRevision(data);
@@ -3712,6 +3902,7 @@ async function openAccountPage() {
 function renderProjectAttachment() {
   const info = document.getElementById("project-attachment-info");
   if (!info) return;
+  document.getElementById("project-attachment-del").classList.toggle("hidden", !state.attachment_name);
   info.textContent = state.attachment_name
     ? "已附材料：" + state.attachment_name + "（重新选择可替换）" : "";
 }
@@ -3727,6 +3918,8 @@ async function uploadProjectAttachment() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || ("上传失败 HTTP " + res.status));
     state.attachment_name = data.attachment_name;
+    state.attachment_revision = data.attachment_revision;
+    state.attachment_problem = "";
     input.value = "";
     renderProjectAttachment();
   } catch (e) { showErr(e.message); }
@@ -3745,7 +3938,7 @@ async function submitOwnProject() {
   btn.disabled = true;
   showNote("正在提交自有项目，请稍候…");
   try {
-    state = await api("/api/submit_project", {repo_url: repoUrl});
+    state = await api("/api/submit_project", {repo_url: repoUrl, attachment_revision: state.attachment_revision});
     showNote("");
     render();
   } catch (e) {
@@ -3901,6 +4094,7 @@ async function uploadCleaned() {
       showNote("本领域交卷成功！请继续选择下一个「待作答」领域。");
       render();
     }
+    else if (state.pending_sync) render();
     else showFinishFail(state.upload_error || "");
   } catch (e) { showFinishFail(e.message); }
   finally {
@@ -4110,7 +4304,8 @@ class ExamHandler(BaseHTTPRequestHandler):
             if self.path == "/api/open_account_page":
                 return self._open_account_page()
             if self.path == "/api/submit_project":
-                return self._submit_project()
+                with _upload_lock:
+                    return self._submit_project()
             if self.path == "/api/kit_update/download":
                 return self._kit_update_download()
             if self.path == "/api/kit_update/open_folder":
@@ -4225,11 +4420,18 @@ class ExamHandler(BaseHTTPRequestHandler):
                     state["uploaded"] = True
             except CloudError:
                 pass
-        # 登录整体重建 state：OTA 版本提示不属于考试会话，跨登录保留
-        prev = load_state()
-        if prev.get("kit_update"):
-            state["kit_update"] = prev["kit_update"]
-        save_state(state)
+        # 重新认证时保留同一考生、本批次已确认的暂存件及逐题索引。
+        with _upload_lock:
+            prev = load_state()
+            if (prev.get("student_id") == student_id and prev.get("pending_sync")
+                    and any(m.get("pending_sync") and m.get("campaign_id") == cfg["campaign_id"]
+                            for _, _, m in _submission_entries(prev))):
+                state.update({k: prev[k] for k in _EXAM_SESSION_KEYS if k in prev})
+                state["stage"] = "finished"
+                state["submissions"] = prev.get("submissions") or {}
+            if prev.get("kit_update"):
+                state["kit_update"] = prev["kit_update"]
+            save_state(state)
         self._send_json(state)
 
     def _session_expired(self):
@@ -4345,9 +4547,10 @@ class ExamHandler(BaseHTTPRequestHandler):
         if not resumed:
             # 新一轮作答（free_creation 换领域/首次开考）：清掉上一轮的交卷残留，
             # 尤其是 repo_url——每次交卷单独问一次，不带入下一领域
-            for k in ("pending_base", "uploaded", "upload_pending", "upload_error",
+            for k in ("pending_base", "uploaded", "upload_pending", "pending_sync", "upload_error",
                       "agent_session_id", "export_method", "finished_at",
-                      "attachment_name", "attachment_revision", "attachment_changing", "repo_url", "slots"):
+                      "attachment_name", "attachment_revision", "attachment_sha256",
+                      "attachment_problem", "attachment_changing", "repo_url", "slots"):
                 state.pop(k, None)
         state.update({
             "stage": "enrolled",
@@ -4470,6 +4673,8 @@ class ExamHandler(BaseHTTPRequestHandler):
             return
         cfg = self.cfg
         base = _slot_base(state, slot)
+        if (load_meta(base) or {}).get("pending_sync"):
+            return self._send_json({"error": "这道题已暂存，等待正式收件，无法重新清洗。"}, status=409)
         PENDING_DIR.mkdir(exist_ok=True)
         # 流式落盘：大导出文件不整读进内存
         head = self.rfile.read(4)
@@ -4514,6 +4719,8 @@ class ExamHandler(BaseHTTPRequestHandler):
             return
         cfg = self.cfg
         base = _slot_base(state, slot)
+        if (load_meta(base) or {}).get("pending_sync"):
+            return self._send_json({"error": "这道题已暂存，等待正式收件，无法重新清洗。"}, status=409)
         PENDING_DIR.mkdir(exist_ok=True)
         opened_ms = iso_to_ms(state["opened_at"]) if state.get("opened_at") else 0
         # 重新扫描并匹配候选：只用服务端扫描结果里的字段，客户端伪造不了任意路径
@@ -4710,9 +4917,7 @@ class ExamHandler(BaseHTTPRequestHandler):
 
         服务端是完成状态的唯一事实源；云端不可达时回 200 + synced=False +
         本地 submissions 兜底，页面照常可用。401 走 _session_expired 清登录态。
-        作废降级：本地显示已交卷（uploaded）但云端已无任何 uploaded 会话
-        （或 free_creation 有领域被作废）时，清场回 logged_in 允许重考；
-        上传未完成的 finished 态不受影响（本地仍指望重传）。"""
+        仅明确作废才允许重考。列表缺项、draft、仅部分题入库均不清场。"""
         state = load_state()
         auth_token = state.get("auth_token")
         if not auth_token:
@@ -4743,30 +4948,41 @@ class ExamHandler(BaseHTTPRequestHandler):
         self._send_json({**current, "ok": True, "synced": True, "my_sessions": sessions})
 
     def _apply_session_sync(self, state: dict, sessions: list[dict]) -> None:
-        subs = merge_submissions(state.get("submissions") or {},
-                                 submissions_from_sessions(sessions))
+        sid = state.get("session_id")
+        sessions = [s for s in sessions or [] if isinstance(s, dict) and s.get("session_id")
+                    and s.get("campaign_id", self.cfg["campaign_id"]) == self.cfg["campaign_id"]]
+        entries = _submission_entries(state)
+        local = state.get("submissions") or {}
+        voided = {s["session_id"] for s in sessions if s.get("status") == "voided"}
+        lost_domain = any(info.get("session_id") in voided for info in local.values())
+        for void_sid in voided:
+            _void_session(state, void_sid)
+        if sid and sid not in voided and entries and not state.get("uploaded"):
+            row = next((s for s in sessions if s["session_id"] == sid and s.get("status") == "uploaded"), None)
+            if row:
+                for i, base, meta in entries:
+                    if (_may_retry_upload(meta) and meta.get("session_id") == sid
+                            and meta.get("campaign_id") == self.cfg["campaign_id"]
+                            and meta.get("slot_index", -1) == (i if _slot_count(state) > 1 else -1)
+                            and _has_slot(row, meta)):
+                        _mark_received(base, meta)
+                if _all_received(state, entries):
+                    _advance_after_upload(state, entries[-1][2])
+                else:
+                    _update_staged_state(state, entries)
+        # 部分入库时整卷也可能是 uploaded；本机仍有缺题时不计为已交领域。
+        if entries and not _all_received(state, entries):
+            sessions = [s for s in sessions if s["session_id"] != sid]
+        local = state.get("submissions") or {}
+        subs = {**local, **merge_submissions(local, submissions_from_sessions(sessions))}
         state["submissions"] = subs
         if state.get("exam_mode") == "free_creation":
             keys = [k for k in (state.get("domain_keys") or []) if k]
-            if state.get("stage") == "logged_in":
-                if keys and all(k in subs for k in keys):
-                    # 全部领域都已交卷（如换机后同步）：收敛到完成页
-                    state["stage"] = "uploaded"
-                    state["uploaded"] = True
-            elif state.get("stage") == "uploaded" and state.get("uploaded"):
-                # 完成页对账：有领域在云端被作废 → 回领域列表重考该领域
-                if keys and not all(k in subs for k in keys):
-                    _clear_exam_fields(state)
-                    state["uploaded"] = False
-                    state["stage"] = "logged_in"
-        elif state.get("uploaded") or state.get("stage") == "uploaded":
-            still_uploaded = any(
-                isinstance(s, dict) and s.get("status") == "uploaded"
-                for s in sessions or [])
-            if not still_uploaded:
+            if state.get("stage") == "logged_in" and keys and all(k in subs for k in keys):
+                state.update(stage="uploaded", uploaded=True)
+            elif state.get("stage") == "uploaded" and lost_domain and any(k not in subs for k in keys):
                 _clear_exam_fields(state)
-                state["uploaded"] = False
-                state["stage"] = "logged_in"
+                state.update(stage="logged_in", uploaded=False)
         save_state(state)
 
     def _download_cleaned(self):
@@ -4831,10 +5047,22 @@ class ExamHandler(BaseHTTPRequestHandler):
             if state.get("attachment_changing"):
                 return self._send_json({"error": "附件更改未完成，请重新选择或移除附件后再确认上传。"},
                                        status=409)
-            return self._upload_confirmed(state, repo_url, confirm=True)
+            # 重复确认暂存批次只做对账和原样补传，避免改变附件归属或仓库链接。
+            staged = any(m.get("pending_sync") for _, _, m in _submission_entries(state))
+            return self._upload_confirmed(state, repo_url, confirm=not staged)
 
     def _upload_confirmed(self, state: dict, repo_url: str, *, confirm: bool):
         """持有上传锁：明确确认时才能加入补传队列，重试不会授予确认。"""
+        try:
+            if confirm and not any(m.get("uploaded") and m.get("attachment_name")
+                                   for _, _, m in _submission_entries(state)):
+                _checked_attachment(state)
+            return self._send_confirmed(state, repo_url, confirm=confirm)
+        except _AttachmentError:
+            _pause_attachment_upload(state)
+            raise
+
+    def _send_confirmed(self, state: dict, repo_url: str, *, confirm: bool):
         if _slot_count(state) > 1:
             return self._upload_all_slots(state, repo_url, confirm=confirm)
         base = state.get("pending_base", "")
@@ -4842,6 +5070,8 @@ class ExamHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "当前没有可重试的交卷"}, status=400)
         entries = _submission_entries(state)
         meta = entries[0][2] if entries else None
+        if meta is not None and meta.get("session_id") != state.get("session_id"):
+            return self._send_json({"error": "本地交卷与本次考试不匹配，请联系组织者。"}, status=409)
         if meta is not None and meta.get("uploaded"):  # 幂等：已经传过
             _advance_after_upload(state, meta)
             save_state(state)
@@ -4855,6 +5085,7 @@ class ExamHandler(BaseHTTPRequestHandler):
         if confirm:
             meta["repo_url"] = repo_url
             meta["attachment_name"] = state.get("attachment_name", "")
+            meta["attachment_sha256"] = state.get("attachment_sha256")
             meta["upload_confirmed"] = True
             save_meta(base, meta)
             state["repo_url"] = repo_url
@@ -4862,15 +5093,20 @@ class ExamHandler(BaseHTTPRequestHandler):
             return self._send_json(
                 {"error": "此清洗件尚未确认。请刷新页面，预览后点「确认上传」。"}, status=400)
         try:
-            upload_session(self.cfg, meta)
+            _upload_one(self.cfg, base, meta)
+        except _Voided as exc:
+            _void_session(state, meta["session_id"])
+            save_state(state)
+            return self._send_json({"error": str(exc)}, status=409)
+        except _AttachmentError:
+            raise
         except CloudError as exc:
             state.update({"stage": "finished", "uploaded": False,
                           "upload_pending": True,
                           "upload_error": _friendly_upload_error(exc)})
+            _update_staged_state(state, entries)
             save_state(state)  # 断网兜底：本地留存，稍后可重试/自动补传
             return self._send_json(state)
-        meta["uploaded"] = True
-        save_meta(base, meta)
         _advance_after_upload(state, meta)
         save_state(state)
         self._send_json(state)
@@ -4882,6 +5118,9 @@ class ExamHandler(BaseHTTPRequestHandler):
             return self._send_json(
                 {"error": "还没有清洗任何一道题的会话——"
                           "请先在第 2 小步逐题清洗"}, status=400)
+        if any(m.get("session_id") != state.get("session_id") or m.get("slot_index") != i
+               for i, _, m in entries):
+            return self._send_json({"error": "本地题号与本次考试不匹配，请联系组织者。"}, status=409)
         allowed = [entry for entry in entries if confirm or entry[2].get("uploaded")
                    or _may_retry_upload(entry[2])]
         if not allowed:
@@ -4890,15 +5129,21 @@ class ExamHandler(BaseHTTPRequestHandler):
         if confirm:
             _confirm_slot_entries(allowed, state, repo_url)
             state["repo_url"] = repo_url
-        failures, last_meta = _upload_slot_entries(allowed, self.cfg)
+        try:
+            failures, last_meta = _upload_slot_entries(allowed, self.cfg)
+        except _Voided as exc:
+            _void_session(state, state["session_id"])
+            save_state(state)
+            return self._send_json({"error": str(exc)}, status=409)
         if failures:
             state.update({"stage": "finished", "uploaded": False,
                           "upload_pending": True,
                           "upload_error": f"第 {'、'.join(failures)} 题上传失败，"
                                           "系统会自动重试，也可点「重试上传」"})
+            _update_staged_state(state, allowed)
             save_state(state)
             return self._send_json(state)
-        if len(allowed) < len(entries):
+        if len(allowed) < len(entries) or not _all_received(state, entries):
             state.update({"stage": "enrolled", "uploaded": False})
             state.pop("upload_pending", None)
             state.pop("upload_error", None)
@@ -4918,7 +5163,10 @@ class ExamHandler(BaseHTTPRequestHandler):
         auth_token = state.get("auth_token")
         if not auth_token:
             return self._send_json({"error": "请先登录"}, status=400)
-        repo_url = str(self._read_body().get("repo_url", "")).strip()
+        body = self._read_body()
+        if body.get("attachment_revision") != state.get("attachment_revision"):
+            return self._send_json({"error": _UPLOAD_REVISION_CHANGED}, status=409)
+        repo_url = str(body.get("repo_url", "")).strip()
         if not repo_url:
             return self._send_json({"error": "请填写 GitHub 仓库链接"}, status=400)
         if not repo_url.startswith(("http://", "https://")):
@@ -4926,10 +5174,9 @@ class ExamHandler(BaseHTTPRequestHandler):
                 {"error": "仓库链接格式不正确：须以 http:// 或 https:// 开头"
                           "（如 https://github.com/用户名/仓库名）"}, status=400)
         fields = {"repo_url": repo_url}
-        files: list[tuple[str, Path]] = []
-        att = self._attachment_path(state)
-        if state.get("attachment_name") and att is not None and att.exists():
-            files.append(("attachment", att))
+        files: list[tuple[str, Path | _Attachment]] = []
+        if attachment := _checked_attachment(state):
+            files.append(("attachment", attachment))
         cfg = self.cfg
         try:
             cloud_request(
@@ -5088,7 +5335,9 @@ class ExamHandler(BaseHTTPRequestHandler):
             if (dest is None or state.get("student_id") != student_id
                     or state.get("session_id") != initial.get("session_id")):
                 return self._send_json({"error": "登录状态已变更，请刷新页面"}, status=400)
-            if any(meta.get("uploaded") for _, _, meta in _submission_entries(state)):
+            if any(meta.get("pending_sync") for _, _, meta in _submission_entries(state)):
+                return self._send_json({"error": "已有题目暂存，等待正式收件，无法修改附件。"}, status=409)
+            if _attachment_locked(state):
                 return self._send_json({"error": _ATTACHMENT_ALREADY_SUBMITTED}, status=409)
             previous_revision = _upload_revision(state)
             PENDING_DIR.mkdir(exist_ok=True)
@@ -5098,16 +5347,21 @@ class ExamHandler(BaseHTTPRequestHandler):
             save_state(state)
             dest.write_bytes(data)
             state["attachment_name"] = filename
+            state["attachment_sha256"] = hashlib.sha256(data).hexdigest()
+            state.pop("attachment_problem", None)
             state.pop("attachment_changing")
             save_state(state)
             revision = _upload_revision(state)
         self._send_json({"attachment_name": filename, "size": length,
+                         "attachment_revision": state["attachment_revision"],
                          "previous_upload_revision": previous_revision, "upload_revision": revision})
 
     def _delete_attachment(self):
         with _upload_lock:
             state = load_state()
-            if any(meta.get("uploaded") for _, _, meta in _submission_entries(state)):
+            if any(meta.get("pending_sync") for _, _, meta in _submission_entries(state)):
+                return self._send_json({"error": "已有题目暂存，等待正式收件，无法修改附件。"}, status=409)
+            if _attachment_locked(state):
                 return self._send_json({"error": _ATTACHMENT_ALREADY_SUBMITTED}, status=409)
             previous_revision = _upload_revision(state)
             dest = self._attachment_path(state)
@@ -5118,10 +5372,13 @@ class ExamHandler(BaseHTTPRequestHandler):
                 save_state(state)
                 dest.unlink(missing_ok=True)
             state.pop("attachment_name", None)
+            state.pop("attachment_sha256", None)
+            state.pop("attachment_problem", None)
             state.pop("attachment_changing", None)
             save_state(state)
             revision = _upload_revision(state)
-        self._send_json({"ok": True, "previous_upload_revision": previous_revision,
+        self._send_json({"ok": True, "attachment_revision": state.get("attachment_revision"),
+                         "previous_upload_revision": previous_revision,
                          "upload_revision": revision})
 
 

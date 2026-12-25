@@ -391,9 +391,44 @@ def check_argv(check, target):
     return os.path.expandvars(str(check).replace("{target}", target)).split()
 
 
-def probe_component(key, spec, extra_path=None):
+def runtime_candidates(key, comp, managed_only):
+    """与 make_launcher_bat.py 顺序一致，避开当前目录和商店占位程序。"""
+    yield os.path.expandvars(comp["verify_files"][0]), []
+    if managed_only:
+        return
+    for exe, args in [(key + ".exe", []), ("py.exe", comp.get("launcher_args"))]:
+        if args is None:
+            continue
+        for directory in os.get_exec_path():
+            path = Path(directory.strip('"')) / exe
+            if not path.is_absolute() or path.parent.name.lower() == "windowsapps":
+                continue
+            yield str(path), args
+
+
+def probe_runtime(key, comp, *, managed_only=False, logger=None):
+    seen = set()
+    failure = "no executable found"
+    for path, prefix in runtime_candidates(key, comp, managed_only):
+        identity = os.path.normcase(path)
+        if identity in seen or not os.path.isfile(path):
+            continue
+        seen.add(identity)
+        rc, out = run_argv([path, *prefix, *comp["probe_args"]], timeout=15)
+        detail = "%s rc=%s output=%s" % (path, rc, out.strip()[:300])
+        if logger:
+            logger.tech("%s probe %s" % (key, detail))
+        if rc == 0 and re.fullmatch(comp["version_regex"], out.strip()):
+            return True, "%s (%s)" % (out.strip(), path)
+        failure = detail
+    return False, failure
+
+
+def probe_component(key, spec, extra_path=None, logger=None):
     """返回 (installed: bool, detail: str)。"""
     comp = spec["components"].get(key, {})
+    if key in ("python", "git"):
+        return probe_runtime(key, comp, logger=logger)
     for rel in comp.get("verify_files", []):
         p = os.path.expandvars(rel)
         if os.path.isfile(p):
@@ -633,7 +668,13 @@ class Engine:
     def step_extract_kit(self):
         self.logger.say("开始安装。目标文件夹：%s" % self.target,
                         "target=%s stage_only=%s debug=%s" % (self.target, self.stage_only, self.debug))
-        read_installed_config(self.target)
+        old = read_installed_config(self.target)
+        workdir = (old or {}).get("agent_workdir")
+        if workdir and (not isinstance(workdir, str) or
+                        (Path(workdir).name == WORKDIR_NAME and
+                         Path(workdir).parent != self.target and not Path(workdir).is_dir())):
+            raise InstallError("原考试工作目录异常。请联系组织者恢复到原位置后再修复。",
+                               "invalid or moved agent_workdir in installed config")
         self.target.mkdir(parents=True, exist_ok=True)
         for name in REQUIRED_KIT_FILES + OPTIONAL_KIT_FILES:
             src = self.payload.kit_file(name)
@@ -699,7 +740,7 @@ class Engine:
     def step_component(self, key):
         comp = self._component(key)
         label = comp.get("label", key)
-        installed, detail = probe_component(key, self.spec)
+        installed, detail = probe_component(key, self.spec, logger=self.logger)
         if installed:
             healthy = True
             check = comp.get("post_install_check")
@@ -722,8 +763,21 @@ class Engine:
         kind = comp.get("kind")
         target = os.path.expandvars(comp.get("target_dir", ""))
         ok_codes = comp.get("ok_exit_codes", [0])
+        if key in ("python", "git"):
+            self.logger.tech("%s target=%s process_bits=%d USERPROFILE=%s LOCALAPPDATA=%s TEMP=%s TMP=%s"
+                             % (key, target, ctypes.sizeof(c_void_p) * 8,
+                                os.getenv("USERPROFILE"), os.getenv("LOCALAPPDATA"),
+                                os.getenv("TEMP"), os.getenv("TMP")))
+            if Path(os.getenv("USERPROFILE", "")).name.lower() == "systemprofile":
+                self.logger.tech("SYSTEM profile: check WOW64 redirection. Retest as a signed-in standard user.")
+            if not Path(target).is_absolute():
+                raise InstallError("无法确定用户安装目录，请核对本机账户环境。", "invalid target=%s" % target)
         if kind == "exe_installer":
             args = str(comp.get("silent_args", "")).split()
+            if key == "python":
+                log = self.target / ("python-setup-%s.log" % uuid.uuid4().hex)
+                args.extend(["/log", str(log)])
+                self.logger.tech("Python setup and MSI logs: %s (same prefix)" % log)
             self.logger.tech("run %s %s" % (src, " ".join(args)))
             try:
                 proc = subprocess.run([str(src)] + args, capture_output=True,
@@ -738,13 +792,17 @@ class Engine:
                                    "%s installer timeout" % key)
             except OSError as e:
                 raise InstallError("无法启动 %s 的安装程序。" % label, repr(e))
+            self.logger.tech("%s kind=%s target=%s exit_code=%s" % (key, kind, target, rc))
             if rc not in ok_codes:
                 raise InstallError(
                     "%s 安装没有成功（内部代码 %s）。可以点「重试」再试一次。" % (label, rc),
                     "%s installer exit code %s" % (key, rc))
         elif kind == "self_extractor":
             args = [str(a).replace("{target}", target) for a in comp.get("extract_args", ["-y"])]
-            Path(target).mkdir(parents=True, exist_ok=True)
+            try:
+                Path(target).mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                raise InstallError("无法创建解压目录，请检查目录权限。", "mkdir %s: %r" % (target, e)) from e
             self.logger.tech("run %s %s" % (src, " ".join(args)))
             try:
                 proc = subprocess.run([str(src)] + args, capture_output=True,
@@ -758,6 +816,7 @@ class Engine:
                 raise InstallError("%s 解压超时。请重试这一步。" % label, "%s extract timeout" % key)
             except OSError as e:
                 raise InstallError("无法启动 %s 的解压程序。" % label, repr(e))
+            self.logger.tech("%s kind=%s target=%s exit_code=%s" % (key, kind, target, rc))
             if rc not in ok_codes:
                 raise InstallError("%s 解压没有成功（内部代码 %s）。" % (label, rc),
                                    "%s sfx exit code %s" % (key, rc))
@@ -768,11 +827,22 @@ class Engine:
                                "unknown component kind %r for %s" % (kind, key))
         # 验证
         verify = comp.get("verify_files", [""])
-        if verify and not self._wait_for_file(verify[0], seconds=120):
+        found = not verify or self._wait_for_file(verify[0], seconds=120)
+        if verify:
+            self.logger.tech("%s wait path=%s timeout=120s found=%s"
+                             % (key, os.path.expandvars(verify[0]), found))
+        if not found:
             raise InstallError(
                 "%s 装完了，但没有找到它该出现的文件（%s）。请重试这一步。"
                 % (label, verify[0]),
                 "verify failed after install: %s" % verify[0])
+        if key in ("python", "git"):
+            ok, detail = probe_runtime(key, comp, managed_only=True, logger=self.logger)
+            if not ok:
+                raise InstallError("%s 文件已出现，但启动或版本检查失败。请重试这一步。" % label,
+                                   "%s managed probe failed: %s" % (key, detail))
+            self.logger.say("%s 安装完成，版本检查通过。" % label, detail)
+            return
         # 真实运行自检（spec 的 post_install_check，如 kimi.cmd --version）。
         # 直接以参数数组运行（run_argv），不手工拼引号——嵌套引号曾导致路径尾部残留
         # 引号、自检必然 FILE_NOT_FOUND（沙箱实测 pwsh/opencode 4 连败即此因）。
@@ -797,7 +867,7 @@ class Engine:
             if rc != 0:
                 raise InstallError(
                     "%s 装好了，但启动自检没有通过（点「重试」可再试一次；"
-                    "多次失败请把安装文件夹里的「安装日志.txt」发给组织者）。" % label,
+                    "多次失败请向组织者提供脱敏后的错误片段）。" % label,
                     "post_install_check %r -> rc=%s out=%s" % (check, rc, out[:2000]))
             self.logger.say("%s 启动自检通过。" % label,
                             "post_install_check ok: %s" % out.strip().splitlines()[:1])
@@ -813,7 +883,10 @@ class Engine:
     def _probe_extra_path(self):
         """本安装器管理的新目录（探测/自检时临时附加进 PATH，不改系统）。"""
         dirs = []
-        for comp in self.spec["components"].values():
+        for key, comp in self.spec["components"].items():
+            if key == "git" and not probe_runtime(
+                    "git", comp, managed_only=True)[0]:
+                continue
             for d in comp.get("path_append", []):
                 p = os.path.expandvars(d)
                 if os.path.isdir(p) and p not in dirs:
@@ -855,7 +928,7 @@ class Engine:
         if rc != 0:
             raise InstallError(
                 "Kimi Code 装好了，但启动自检没有通过（点「重试」可再试一次；"
-                "多次失败请把安装文件夹里的「安装日志.txt」发给组织者）。",
+                "多次失败请向组织者提供脱敏后的错误片段）。",
                 "kimi.cmd --version -> rc=%s out=%s" % (rc, out[:2000]))
         self.logger.say("Kimi Code 启动自检通过。",
                         "shim=%s version=%s" % (shim_path, out.strip().splitlines()[:1]))
@@ -863,6 +936,9 @@ class Engine:
     def step_path(self):
         dirs = []
         for key, comp in self.spec["components"].items():
+            if key == "git" and not probe_runtime(
+                    "git", comp, managed_only=True)[0]:
+                continue
             for d in comp.get("path_append", []):
                 p = os.path.expandvars(d)
                 if os.path.isdir(p) and p not in dirs:
@@ -1067,7 +1143,7 @@ def run_gui():
                     messagebox.showerror(
                         "安装器遇到意外问题",
                         "发生了一个预料之外的错误，安装可能中断。\n%s\n\n"
-                        "请把这个文件发给组织者，已装好的部分重开安装器会自动识别并跳过。"
+                        "请只向组织者提供脱敏后的错误片段。重新运行安装器可再次检测组件。"
                         % ("错误记录已保存到桌面：%s" % dump if dump
                            else "错误记录已保存到临时目录（%s）。" % tempfile.gettempdir()))
                 except Exception:
@@ -1147,11 +1223,11 @@ def run_gui():
                         where = ("\n\n为方便排障，完整日志已复制一份到桌面：\n%s"
                                  "（安装文件夹里的「安装日志.txt」也有同样内容）" % dump
                                  if dump else
-                                 "\n\n完整日志在安装文件夹的「安装日志.txt」里，请发给组织者。")
+                                 "\n\n完整日志在安装文件夹的「安装日志.txt」里。")
                         retry = messagebox.askretrycancel(
                             "安装遇到问题",
-                            friendly + where + "\n\n要重试这一步吗？（点「取消」结束安装，"
-                                       "已装好的部分不会坏）")
+                            friendly + where + "\n日志可能包含用户名和路径，只向组织者提供脱敏后的错误片段。"
+                                       "\n\n要重试这一步吗？点「取消」可结束安装，不会自动回退。")
                         if retry:
                             self.pages["ProgressPage"].set_running()
                             self.run_from(idx)
@@ -1300,7 +1376,7 @@ def run_gui():
         ROWS = [
             ("cmd", "cmd 命令行（必需）", True),
             ("powershell", "PowerShell（可选）", True),
-            ("python", "Python 3.12", False),
+            ("python", "Python 3.12+", False),
             ("node", "Node.js", False),
             ("git", "Git", False),
             ("pwsh", "PowerShell 7", False),
@@ -1357,7 +1433,7 @@ def run_gui():
                 go_on = messagebox.askyesno(
                     "已存在安装文件夹",
                     "桌面上已经有「%s」文件夹（可能之前安装过）。\n\n"
-                    "选「是」：进入修复模式，更新程序并保留考试配置和作答数据。"
+                    "请先关闭服务，备份整个安装目录及自定义工作目录。\n选「是」进入修复模式，更新程序并保留考试配置和作答数据。"
                     "作答工具采用本次选择，已装组件自动跳过。\n"
                     "选「否」：退出安装器（什么都不会改动）。"
                     % INSTALL_DIR_NAME)
@@ -1556,14 +1632,14 @@ def run_gui():
                 "2. 等浏览器自动打开机试页面，同时你的 AI 工具（%s）会自动打开；"
                 % AGENT_LABELS[wz.agent],
                 "3. 在机试页面登录学号、看题，在 AI 工具里作答；",
-                "4. 答完回到机试页面，点大按钮「清洗并上传」就完成交卷。"])
+                "4. 逐题清洗并检查预览和附件，确认上传后核对每题收件状态。"])
             block("想单独使用 AI 工具时", [
                 "按键盘 Win + R，输入 cmd 回车，在黑窗口里输入：%s"
                 % ("kimi" if wz.agent == "kimi" else "opencode"),
                 "（安装时已把工具登记进系统，任何位置都能直接用。）"])
             block("如何卸载考试系统", [
-                "直接删除桌面的「%s」文件夹即可，" % INSTALL_DIR_NAME,
-                "考试系统不进注册表、没有其他残留。"])
+                "先核对收件、备份数据，再处理桌面的「%s」文件夹和启动快捷方式。" % INSTALL_DIR_NAME,
+                "另装的软件、PATH 设置和外部工作目录会保留。"])
             block("长期送你的软件", [
                 "Python / Node.js / Git / PowerShell 7 已经作为正常软件装进你的电脑，"
                 "可以长期使用；",
@@ -1571,7 +1647,7 @@ def run_gui():
                 "想让 Windows 11 终端默认用 PowerShell 7：打开「终端」→ 设置 → 启动 →",
                 "默认配置文件 → 选「PowerShell 7 (Alethic)」（不改也完全不影响考试）。"])
             block("遇到问题？", [
-                "把桌面「%s」文件夹里的「安装日志.txt」发给社团，我们帮你看。" % INSTALL_DIR_NAME,
+                "查看桌面「%s」里的「安装日志.txt」，只提供脱敏后的错误片段。" % INSTALL_DIR_NAME,
                 "也可以重新运行本安装器：已装好的部分会自动识别并跳过。"])
             text.configure(state="disabled")
             text.tag_configure("h", font=F(12, True), foreground="#1d4ed8",

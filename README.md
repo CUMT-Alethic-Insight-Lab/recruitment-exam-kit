@@ -7,6 +7,14 @@ Alethic Insight 招新机试的 **Windows 考生端、会话清洗器与离线�
 - 本仓权威来源：<https://github.com/CUMT-Alethic-Insight-Lab/recruitment-exam-kit>。
 - 服务端与 HTTP 契约权威来源：[recruitment-exam-platform](https://github.com/CUMT-Alethic-Insight-Lab/recruitment-exam-platform)。
 
+## 2026.12.25-1 维护候选
+
+先更新考试服务，再配套更新考生端。按[逐题回执约定](https://github.com/CUMT-Alethic-Insight-Lab/recruitment-exam-platform/blob/main/docs/SUBMISSION_RECEIPTS.md)核对所交题目。热备收到文件时显示待同步。客户端保留本机材料，重启后继续对账。已选附件缺失、内容变化或旧记录缺少附件摘要时，客户端会暂停发送，避免漏交附件。
+
+多题考试按配置使用单一路径。cloud 模式直传云端，lan 模式只向接收机发送文件。多题暂不自动尝试 P2P，避免不同题目的材料分散在接收机和云端。单题 cloud 模式仍可尝试 P2P。已有待传或部分上传记录时，请先核对收件位置，避免中途换版或切换模式。
+
+这是维护版本的源码说明，正式安装包与开放时间以当届公告为准。
+
 ## 2026.12.24-1 升级说明
 
 清洗后先核对每题预览与附件，再确认交卷。后台只补传已确认的内容。更换预览或附件后，旧页面的确认会失效。旧版没有确认标记的待传件需重新预览确认。请先关闭旧服务再升级，刷新所有旧页面。升级前备份考试目录，修复安装后核对原考试地址、届次和上传模式。
@@ -109,9 +117,9 @@ python build_installer.py             # 校验、组装、打包、自检
 
 本仓从上述平台固定提交执行 `git subtree split --prefix=exam_kit`，拆分顶点为
 `13e6d9fb7a0f9e846c69d5aa070b343af67ac481`。历史仅保留该子目录的提交，文件直接位于仓库根部；subtree 拆分会重写提交 ID，旧仓原提交仍是审计来源。后续改动以本仓为权威，不再同时修改旧仓 `exam_kit/`。
-原仓及其未提交内容保留。原 `exam_kit/` 完整本地副本（含构建物、runtime、pending 等排除内容）现位于 `P:/AlethicInsightWorkspace/private-data/legacy-exam-kit-local`，不进入本公共仓；平台线上服务未因拆分改动。
+旧版构建物、运行环境、待传记录和本地备份均保留在受控环境，不随本仓分发。
 
-2026-11-17 追加：经用户明确授权，考试仓由 `alethicinsight-platform` 恢复为 [recruitment-exam-platform](https://github.com/CUMT-Alethic-Insight-Lab/recruitment-exam-platform)，GitHub 保留旧 URL 重定向；上述固定提交仍为历史来源。根 `server/` 仅承担考试运行，`main` 的 `member-platform/` 副本仍待 [PR #7](https://github.com/CUMT-Alethic-Insight-Lab/recruitment-exam-platform/pull/7) 移除，不能宣称已完成源码去重。本套件名称不变；考生指南中的 OTA 元数据审核发布者同步恢复为考试仓。本次仅更新文档，不发布安装包、不部署、不迁移数据。
+考试服务已恢复使用 [recruitment-exam-platform](https://github.com/CUMT-Alethic-Insight-Lab/recruitment-exam-platform) 仓名。[PR #7](https://github.com/CUMT-Alethic-Insight-Lab/recruitment-exam-platform/pull/7) 已移除重复的成员平台源码。考试仓维护考试服务和下载元数据，本仓维护考生端源码和安装器。
 
 - 源码回滚：使用已知良好提交/版本建立修复分支并通过普通 revert 或修复提交交付，不强推重写公共 `main`；需要比对原实现时检查上述 split 顶点。
 - 运行包回滚：停掉本地考试服务，备份含隐私数据的状态/补传文件到受控位置，由维护者确认兼容性后重新安装已验证包，不覆盖正在运行的程序或丢弃未交卷材料。

@@ -64,7 +64,7 @@ python-3.12.10-amd64.exe /quiet InstallAllUsers=0 PrependPath=1 Include_test=0
 部署（cmd 原生，无需管理员）：
 
 ```
-PortableGit-2.55.0.5-64-bit.7z.exe -o "%LOCALAPPDATA%\Programs\AlethicTools\git" -y
+PortableGit-2.55.0.5-64-bit.7z.exe -y "-o%LOCALAPPDATA%\Programs\AlethicTools\git"
 ```
 
 - `-o` 指定目标目录（**必须写在 -o 与路径之间无空格**，7-Zip SFX 语法），`-y` 全部确认。

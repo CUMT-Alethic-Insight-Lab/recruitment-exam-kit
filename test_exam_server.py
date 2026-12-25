@@ -257,7 +257,9 @@ class _StubCloudHandler(BaseHTTPRequestHandler):
         })
         mode = self.server.mode
         payload = {
-            "ok": (200, {"ok": True}),
+            "ok": (200, {"id": "cloud-ses-1", "campaign_id": "2026autumn", "status": "uploaded"}),
+            "staged": (202, {"session_id": "cloud-ses-1", "campaign_id": "2026autumn",
+                             "status": "pending_sync", "slot": 0}),
             "conflict": (409, {"detail": {"code": "already_uploaded", "message": "已上传"}}),
             "unauthorized": (401, {"detail": {"code": "invalid_token", "message": "凭证无效"}}),
             "error": (500, {"detail": {"code": "internal", "message": "boom"}}),
@@ -321,6 +323,36 @@ class TestUploadSession(unittest.TestCase):
         })
         self.assertEqual(files["cleaned"], b'{"x": 1}\n')
 
+    def test_staging_is_not_success_on_either_transport(self):
+        self.httpd.mode = "staged"
+        for transport in ("curl", "urllib"):
+            if transport == "curl" and not es._curl_exe():
+                continue
+            with self.subTest(transport=transport), mock.patch.object(es, "_http_transport", return_value=transport):
+                meta = dict(self.meta, slot_index=0, upload_confirmed=True)
+                failed, last = es._upload_slot_entries([(0, "demo", meta)], self._cfg())
+                self.assertEqual((failed, last), (["1"], None))
+                self.assertTrue(es.load_meta("demo")["pending_sync"])
+                self.assertFalse(meta["uploaded"])
+
+    def test_only_confirm_the_matching_slot_and_session(self):
+        meta = dict(self.meta, slot_index=1)
+        row = dict(session_id=meta["session_id"], campaign_id="2026autumn", status="uploaded",
+                   received_slots=[1])
+        for code in (200, 409):
+            def check(data):
+                if code == 409:
+                    data = {"detail": dict(data, code="already_uploaded")}
+                es._check_upload_response(code, json.dumps(data).encode(), self._cfg(), meta)
+            check(row)
+            for change in ({"received_slots": [0]}, {"received_slots": [True]},
+                           {"session_id": "other"}, {"campaign_id": "other"}, {"status": "draft"}):
+                with self.subTest(code=code, change=change), self.assertRaises(es.CloudError):
+                    check(dict(row, **change))
+        for raw in (b"{}", b"not JSON", b'{"status":"pending_sync"}'):
+            with self.assertRaises(es.CloudError):
+                es._check_upload_response(200, raw, self._cfg(), meta)
+
     def test_409_already_uploaded_is_idempotent(self):
         self.httpd.mode = "conflict"
         es.upload_session(self._cfg(), self.meta)  # 不应抛异常
@@ -341,6 +373,7 @@ class TestUploadSession(unittest.TestCase):
         att = es.PENDING_DIR / "attachment_08260001.zip"
         att.write_bytes(b"PK\x03\x04zipdata")
         self.meta["attachment_name"] = "work.zip"
+        self.meta["attachment_sha256"] = hashlib.sha256(att.read_bytes()).hexdigest()
         es.upload_session(self._cfg(), self.meta)
         _, files = _parse_multipart(
             self.httpd.requests[0]["body"], self.httpd.requests[0]["content_type"])
@@ -625,6 +658,17 @@ class TestLoginFlow(TestAuthFlowBase):
         self.assertEqual(state["exam_mode"], "standard")
         self.assertIn("exam_mode", out)
 
+    def test_login_keeps_staged_session_after_token_expiry(self):
+        self.write_state(stage="", pending_sync=True, session_id="s", pending_base="b",
+                         upload_pending=True, uploaded=False)
+        es.save_meta("b", dict(session_id="s", campaign_id="2026autumn", pending_sync=True,
+                               upload_confirmed=True, uploaded=False))
+        out = self.post_json("/api/login", {"student_id": "08260001", "password": "08260001"})
+        self.assertEqual(out["stage"], "finished")
+        self.assertEqual(out["pending_base"], "b")
+        self.assertTrue(out["pending_sync"])
+        self.assertEqual(out["auth_token"], _AUTH_TOKEN)
+
     def test_login_unknown_student_maps_404(self):
         self.cloud.mode = "no_application"
         req = urllib.request.Request(
@@ -691,6 +735,13 @@ class TestMySessionsReconcile(TestAuthFlowBase):
         self.assertNotIn("session_id", data)
         self.assertEqual(self.read_state()["stage"], "logged_in")
 
+    def test_absence_or_draft_does_not_void_a_submission(self):
+        for sessions in ([], [self._session("draft")], [dict(self._session("voided"), session_id="other")]):
+            self._seed_uploaded_state(pending_base="preserved")
+            self.cloud.my_sessions = sessions
+            self.assertEqual(self.get_json("/api/my_sessions")["pending_base"], "preserved")
+            self.assertTrue(self.read_state()["uploaded"])
+
     def test_still_uploaded_keeps_done_page(self):
         self._seed_uploaded_state()
         self.cloud.my_sessions = [self._session("uploaded")]
@@ -708,9 +759,10 @@ class TestMySessionsReconcile(TestAuthFlowBase):
         self.assertEqual(data.get("pending_base"), "b1")
 
     def test_free_creation_partial_void_returns_to_wizard(self):
-        self._seed_uploaded_state(exam_mode="free_creation",
-                                  domain_keys=["llm_arch", "rl"])
+        self._seed_uploaded_state(exam_mode="free_creation", domain_keys=["llm_arch", "rl"],
+                                  submissions={"rl": {"session_id": "old-rl"}})
         self.cloud.my_sessions = [
+            dict(self._session("voided", domains=["rl"]), session_id="old-rl"),
             self._session("uploaded", domains=["llm_arch"], track="track3")]
         data = self.get_json("/api/my_sessions")
         self.assertEqual(data["stage"], "logged_in")
@@ -1011,9 +1063,10 @@ class TestSubmitProjectFlow(TestAuthFlowBase):
         self.assertEqual(state["repo_url"], "https://github.com/x/y")
 
     def test_submit_with_attachment_includes_file(self):
-        self.write_logged_in(attachment_name="work.zip")
         att = es.PENDING_DIR / "attachment_08260001.zip"
         att.write_bytes(b"PK\x03\x04zipdata")
+        self.write_logged_in(attachment_name="work.zip",
+                             attachment_sha256=hashlib.sha256(att.read_bytes()).hexdigest())
         status, _ = self._post_project({"repo_url": "https://github.com/x/y"})
         self.assertEqual(status, 200)
         req = self.cloud.requests[-1]
@@ -1023,9 +1076,10 @@ class TestSubmitProjectFlow(TestAuthFlowBase):
 
     def test_submit_calls_cloud_request_multipart_contract(self):
         # mock cloud_request 断言 FormData 字段与 Bearer（不含真实网络）
-        self.write_logged_in(attachment_name="work.zip")
         att = es.PENDING_DIR / "attachment_08260001.zip"
         att.write_bytes(b"PK")
+        self.write_logged_in(attachment_name="work.zip",
+                             attachment_sha256=hashlib.sha256(att.read_bytes()).hexdigest())
         with mock.patch.object(
                 es, "cloud_request", return_value=(200, {"ok": True})) as cr:
             status, out = self._post_project(
@@ -1037,7 +1091,7 @@ class TestSubmitProjectFlow(TestAuthFlowBase):
         self.assertTrue(args[2].endswith("/applications/me/project"))
         self.assertEqual(kwargs["multipart_fields"],
                          {"repo_url": "https://github.com/x/y"})
-        self.assertEqual(kwargs["multipart_files"], [("attachment", att)])
+        self.assertEqual(kwargs["multipart_files"], [("attachment", es._Attachment(att.name, b"PK"))])
         self.assertEqual(kwargs["bearer"], _AUTH_TOKEN)
 
     def test_submit_conflict_409_friendly(self):
@@ -1204,6 +1258,49 @@ class TestFinishFlow(_UploadFlowTestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertIs(confirmed_on_disk[0], True)
         self.assertEqual(self.calls[0]["repo_url"], "https://github.com/x/y")
+
+    def test_staging_survives_server_restart_and_forwarding_failure(self):
+        base = self._post_clean(self._kimi_zip_bytes())["preview_base"]
+        with mock.patch.object(es, "upload_session", side_effect=es._PendingSync("暂存")):
+            data = self._post_upload()
+        self.assertTrue(data["pending_sync"])
+        self.assertFalse(data["uploaded"])
+        self.stop_server()
+        self.start_server()
+        self.assertEqual(self._get_exam_state()["stage"], "finished")
+        row = dict(campaign_id="2026autumn", session_id="cloud-ses-1", status="draft", received_slots=[])
+        es.upload_session = self.orig["upload_session"]
+        with mock.patch.object(es, "cloud_request", return_value=(200, row)) as query, \
+                mock.patch.object(es, "_http_transport", return_value="curl"), \
+                mock.patch.object(es, "_curl_exe", return_value="stub"), \
+                mock.patch.object(es, "_is_cf_fronted", return_value=False), \
+                mock.patch.object(es._P2P, "effective_cfg", side_effect=AssertionError("不得切换链路")), \
+                mock.patch.object(es, "_curl_exec", return_value=(503, b"{}")) as post:
+            _scan_pending_uploads()
+            self.assertTrue(es.load_meta(base)["pending_sync"])
+            self.assertEqual(query.call_args.kwargs["session_token"], "tok-1")
+            self.assertTrue((es.PENDING_DIR / es.load_meta(base)["cleaned_jsonl"]).is_file())
+            self.assertTrue(self._post_retry()["pending_sync"])
+            row.update(status="uploaded", received_slots=[-1])
+            _scan_pending_uploads()
+            _scan_pending_uploads()
+            self.assertEqual(post.call_count, 2)
+        self.assertEqual(self.read_state()["stage"], "uploaded")
+        self.assertTrue(es.load_meta(base)["uploaded"])
+
+    def test_explicit_void_stops_retry_and_retains_materials(self):
+        base = self._post_clean(self._kimi_zip_bytes())["preview_base"]
+        with mock.patch.object(es, "upload_session", side_effect=es._PendingSync("暂存")):
+            self._post_upload()
+        es.upload_session = self.orig["upload_session"]
+        row = dict(campaign_id="2026autumn", session_id="cloud-ses-1", status="voided", received_slots=[])
+        with mock.patch.object(es, "cloud_request", return_value=(200, row)) as query:
+            _scan_pending_uploads()
+            _scan_pending_uploads()
+            query.assert_called_once()
+        self.assertTrue(es.load_meta(base)["voided"])
+        self.assertTrue((es.PENDING_DIR / es.load_meta(base)["cleaned_jsonl"]).is_file())
+        self.assertEqual(self.read_state()["stage"], "logged_in")
 
     def test_confirmed_upload_failure_is_retried_by_worker(self):
         def failing_upload(cfg, meta):
@@ -1589,6 +1686,38 @@ class TestSlotUploadFlow(_UploadFlowTestCase):
         self.assertEqual(self.read_state()["stage"], "enrolled")
         self.assertIs(_read_pending_meta(base0)["upload_confirmed"], False)
         self.assertEqual(_read_pending_meta(base1), legacy)
+
+    def test_two_staged_slots_require_both_receipts(self):
+        bases = [self._clean_slot(i)["preview_base"] for i in (0, 1)]
+        state = self.read_state()
+        state.update(auth_token="synthetic", exam_mode="free_creation", domain_keys=["x"], domain_tags=["x"])
+        es.save_state(state)
+        with mock.patch.object(es, "upload_session", side_effect=es._PendingSync("暂存")):
+            self.assertTrue(self._post_upload()["pending_sync"])
+        self.assertEqual(self._clean_slot_error(0)[0], 409)
+        self.assertTrue(all(es.load_meta(b)["pending_sync"] for b in bases))
+
+        def sync(**overrides):
+            row = dict(session_id=state["session_id"], status="uploaded", domain_tags=["x"])
+            row.update(overrides)
+            with mock.patch.object(es, "cloud_request", return_value=(200, [row])), \
+                    urllib.request.urlopen(self.url("/api/my_sessions")) as response:
+                return json.load(response)
+
+        for kwargs in ({}, {"received_slots": [0, 1], "session_id": "other", "domain_tags": []},
+                       {"status": "draft", "received_slots": []}, {"received_slots": [0]}):
+            data = sync(**kwargs)
+            self.assertEqual(data["stage"], "finished")
+            self.assertNotIn("x", data["submissions"])
+        self.assertTrue(es.load_meta(bases[0])["uploaded"])
+        self.assertEqual(self.read_state()["upload_error"].split("题")[0].strip(), "第 2")
+        self.assertTrue(es.load_meta(bases[1])["pending_sync"])
+        for _ in range(2):
+            data = sync(received_slots=[0, 1])
+            self.assertEqual(data["stage"], "uploaded")
+            self.assertEqual(list(data["submissions"]), ["x"])
+            self.assertNotIn("pending_sync", data)
+        self.assertFalse(es._has_unuploaded_meta())
 
     def test_failure_then_worker_retries_failed_slot(self):
         bases = [self._clean_slot(slot)["preview_base"] for slot in (0, 1)]

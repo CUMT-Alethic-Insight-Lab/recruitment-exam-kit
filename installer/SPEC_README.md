@@ -17,7 +17,11 @@
 - `kind`：`exe_installer`（静默装完即走）｜`zip_strip_root`（zip 剥一层根目录解压）｜
   `zip_flat`（原样解压）｜`self_extractor`（带参数运行自解压 exe，`{target}` 占位符）。
 - `verify_files`：装完/探测时的落盘文件校验；`verify_cmds` 用 `cmd.exe /d /c` 探测，
-  `version_regex` 非空时要求输出正则匹配（python 用 `3\.12`）。
+  `version_regex` 非空时要求输出正则匹配。
+- Python 与 Git 先尝试指定文件，再逐个检查 PATH 上的同名 exe，Python 最后尝试 `py.exe -3.12`。
+  执行 `probe_args` 必须成功，版本输出须完整匹配。接受 Python 3.12 及更新的 3.x（含关键标准库）和 Git 2.x。
+  新装后只验证指定位置。更新上述路径、参数或正则后，在仓库根运行 `python make_launcher_bat.py` 重新生成三个启动脚本。
+  Python 静默安装额外传入 `/log` 和本次日志绝对路径，按同一前缀查找 MSI 分日志。
 - `post_install_check`：装完后的真实运行自检命令模板（`{target}` 展开为该组件
   target_dir），探测时安装器把各组件 `path_append` 目录**临时**附加进子进程 PATH
   （不改系统）；失败视为该步失败、可重试。当前用于 kimi（`.bin\kimi.cmd --version`）
