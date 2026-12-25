@@ -49,6 +49,7 @@ import zipfile
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NamedTuple
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -363,7 +364,7 @@ def _curl_exec(argv: list[str], input_data: bytes | None = None,
         code = int(proc.stdout.decode().strip() or 0) if proc.stdout.strip() else 0
         body = b""
         if os.path.isfile(tmp):
-            body = open(tmp, "rb").read()
+            body = Path(tmp).read_bytes()
         if proc.returncode != 0 or code == 0:
             err = (proc.stderr or b"").decode("utf-8", "replace").strip()
             raise CloudError(f"无法连接云端（{argv[-1]}）：{err or 'curl 执行失败'}")
@@ -423,13 +424,49 @@ def _parse_cloud_error(status: int, raw: bytes) -> CloudError:
     return CloudError(message, status=status, detail=detail)
 
 
+class _AttachmentError(CloudError):
+    def __init__(self):
+        super().__init__("所选附件缺失、不可读或与原选择不符。已暂停发送，请重新选择附件或明确移除后再确认。",
+                         status=409, friendly=True)
+
+
+class _Attachment(NamedTuple):
+    name: str
+    data: bytes
+
+    def read_bytes(self) -> bytes:
+        return self.data
+
+
+def _checked_attachment(record: dict) -> _Attachment | None:
+    """只发送实际校验过的字节。旧记录无摘要时不能以当前磁盘内容代替考生的选择。"""
+    if record.get("attachment_changing"):
+        raise _AttachmentError()
+    if not record.get("attachment_name"):
+        if record.get("attachment_sha256"):
+            raise _AttachmentError()
+        return None
+    if not record.get("student_id") or not record.get("attachment_sha256"):
+        raise _AttachmentError()
+    path = PENDING_DIR / f"attachment_{record['student_id']}.zip"
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(ATTACHMENT_MAX_BYTES + 1)
+    except OSError:
+        raise _AttachmentError() from None
+    if (not data or len(data) > ATTACHMENT_MAX_BYTES
+            or hashlib.sha256(data).hexdigest() != record["attachment_sha256"]):
+        raise _AttachmentError()
+    return _Attachment(path.name, data)
+
+
 def cloud_request(cfg: dict, method: str, path: str, body: dict | None = None,
                   session_token: str | None = None,
                   bearer: str | None = None,
                   multipart_fields: dict | None = None,
-                  multipart_files: list[tuple[str, Path]] | None = None):
+                  multipart_files: list[tuple[str, Path | _Attachment]] | None = None):
     """JSON/GET 之外的可选 multipart 模式：传 multipart_fields / multipart_files
-    （files 为 (字段名, 文件路径)）即按 multipart/form-data 发送（自有项目直交用，
+    （files 为 (字段名, 文件路径或已校验的附件)）即按 multipart/form-data 发送（自有项目直交用，
     附件可达 50MB，故超时口径与交卷上传一致，至少 300s）。"""
     url = f"{cfg['cloud_base']}{path}"
     is_multipart = multipart_fields is not None or multipart_files is not None
@@ -457,14 +494,8 @@ def cloud_request(cfg: dict, method: str, path: str, body: dict | None = None,
             argv += ["-H", f"Authorization: Bearer {bearer}"]
         argv += ["-H", "Accept: application/json"]
         payload = None
-        if is_multipart:
-            for name, value in (multipart_fields or {}).items():
-                argv += ["-F", f"{name}={value}"]
-            for name, fpath in (multipart_files or []):
-                argv += ["-F", f"{name}=@{fpath};type=application/octet-stream"]
-            argv += ["-X", method, url]
-        elif data is not None:
-            argv += ["-H", "Content-Type: application/json", "-X", method,
+        if data is not None:
+            argv += ["-H", f"Content-Type: {content_type}", "-X", method,
                      "--data-binary", "@-", url]
             payload = data
         else:
@@ -510,8 +541,8 @@ def load_cleaner():
     return None
 
 
-def build_multipart(fields: dict, files: list[tuple[str, Path]]) -> tuple[bytes, str]:
-    """手卷 multipart/form-data。files 为 (字段名, 文件路径)。
+def build_multipart(fields: dict, files: list[tuple[str, Path | _Attachment]]) -> tuple[bytes, str]:
+    """手卷 multipart/form-data。files 为 (字段名, 文件路径或已校验的附件)。
     返回 (请求体字节, Content-Type 头)。"""
     boundary = f"----AlethicExam{uuid.uuid4().hex}"
     parts: list[bytes] = []
@@ -538,10 +569,11 @@ def upload_session(cfg: dict, meta: dict) -> None:
     401/4xx/5xx/网络错误抛 CloudError。"""
     if cfg.get("upload_mode") == "lan":
         return upload_session_lan(cfg, meta)
+    attachment = _checked_attachment(meta)
     p2p_cfg = _P2P.effective_cfg(cfg)
     if p2p_cfg is not None:
         try:
-            upload_session_lan(p2p_cfg, meta)
+            _send_session_lan(p2p_cfg, meta, attachment)
             return
         except CloudError as exc:
             # tailnet 链路中途失败：文件仍在本机 pending_upload，回退云端直传，
@@ -559,10 +591,8 @@ def upload_session(cfg: dict, meta: dict) -> None:
     if repo_url:
         fields["repo_url"] = repo_url
     files = [("cleaned", cleaned)]
-    if meta.get("attachment_name"):
-        att = PENDING_DIR / f"attachment_{meta['student_id']}.zip"
-        if att.exists():
-            files.append(("attachment", att))
+    if attachment:
+        files.append(("attachment", attachment))
     body, content_type = build_multipart(fields, files)
     url = f"{cfg['cloud_base']}/api/campaigns/{cfg['campaign_id']}/sessions"
     # 上传用独立的长超时：几 MB 的清洗件在慢上行的家用宽带上远超 10s 的
@@ -577,15 +607,12 @@ def upload_session(cfg: dict, meta: dict) -> None:
                 "请联系组织者处理。", status=0, friendly=True)
         argv = [exe, "-H", f"X-Session-Token: {meta['session_token']}",
                 "-H", "Accept: application/json"]
-        for name, value in fields.items():
-            argv += ["-F", f"{name}={value}"]
-        for name, path in files:
-            argv += ["-F", f"{name}=@{path};type=application/octet-stream"]
-        argv.append(url)
+        # 与 urllib 共用已校验的请求体，避免 curl 按文件名重读被替换的 ZIP。
+        argv += ["-H", f"Content-Type: {content_type}", "--data-binary", "@-", url]
         if _is_cf_fronted(url):  # CF 前置：退避重试，绝不回退 urllib
-            code, raw = _curl_exec_cf(argv, timeout=upload_timeout, url=url)
+            code, raw = _curl_exec_cf(argv, input_data=body, timeout=upload_timeout, url=url)
         else:
-            code, raw = _curl_exec(argv, timeout=upload_timeout)
+            code, raw = _curl_exec(argv, input_data=body, timeout=upload_timeout)
         if 200 <= code < 300:
             return
         err = _parse_cloud_error(code, raw)
@@ -682,6 +709,10 @@ def upload_session_lan(cfg: dict, meta: dict) -> None:
     """交卷分流：文件传局域网接收机，云端只收轻量「已交卷」标记（不带文件）。
     顺序：先收齐文件再标云端——中途失败留在 pending_upload 补传，重传幂等
     （接收机覆盖写，云端标记 409 already_uploaded 视为成功）。"""
+    return _send_session_lan(cfg, meta, _checked_attachment(meta))
+
+
+def _send_session_lan(cfg: dict, meta: dict, attachment: _Attachment | None) -> None:
     base = str(cfg.get("lan_receiver_base") or "").strip()
     if not base:
         raise CloudError("config.json 的 upload_mode=lan 但未配置 lan_receiver_base，"
@@ -709,16 +740,16 @@ def upload_session_lan(cfg: dict, meta: dict) -> None:
     uploads.append((f"cleaned_jsonl{suffix}", PENDING_DIR / meta["cleaned_jsonl"]))
     if meta.get("cleaned_md"):
         uploads.append((f"cleaned_md{suffix}", PENDING_DIR / meta["cleaned_md"]))
-    if meta.get("attachment_name") and (slot_index in (None, 0) or meta.get("confirmation_batch")):
-        uploads.append(("attachment",
-                        PENDING_DIR / f"attachment_{meta['student_id']}.zip"))
     for kind, path in uploads:
         if not path.exists():
             if kind.startswith("cleaned_jsonl"):
                 raise CloudError(f"清洗文件缺失：{path.name}")
-            continue  # md / 附件缺失不算错（与云端上传口径一致）
+            continue  # 可选 Markdown
         lan_http(base, "POST", f"{api}/file/{kind}", data=path.read_bytes(),
                  headers={"X-Filename": path.name}, timeout=300, socks5=socks5)
+    if attachment:
+        lan_http(base, "POST", f"{api}/file/attachment", data=attachment.data,
+                 headers={"X-Filename": attachment.name}, timeout=300, socks5=socks5)
     lan_http(base, "POST", f"{api}/done",
              data=json.dumps({"repo_url": repo_url}).encode("utf-8"),
              headers={"Content-Type": "application/json"}, timeout=timeout,
@@ -1027,12 +1058,35 @@ def _revoke_attachment_confirmations(state: dict) -> None:
             save_meta(base, meta)
 
 
+def _pause_attachment_upload(record: dict) -> None:
+    # 同一会话的其他题也停止补传，避免只发正文。换过登录后不覆盖当前界面。
+    for base, meta in _retryable_uploads():
+        if (meta.get("student_id") == record.get("student_id")
+                and meta.get("session_id") == record.get("session_id")):
+            meta["upload_confirmed"] = False
+            save_meta(base, meta)
+    state = load_state()
+    if (state.get("student_id") == record.get("student_id")
+            and state.get("session_id") == record.get("session_id")):
+        state["attachment_problem"] = str(_AttachmentError())
+        save_state(state)
+
+
 def retry_pending_uploads(cfg: dict | None = None) -> None:
     """仅补传已经确认、尚未上传的交卷（每项间隔 1s）。"""
     cfg = cfg or load_config()
-    for base, meta in _retryable_uploads():
+    # 先处理带附件的题。即使文件名排序有变化，坏附件也必须阻止同会话的其他题。
+    blocked = set()
+    for base, meta in sorted(_retryable_uploads(), key=lambda pair: not pair[1].get("attachment_name")):
+        key = (meta.get("student_id"), meta.get("session_id"))
+        if key in blocked:
+            continue
         try:
             upload_session(cfg, meta)
+        except _AttachmentError:
+            blocked.add(key)
+            _pause_attachment_upload(meta)
+            continue
         except CloudError as exc:
             print(f"[exam_server] 自动补传失败 {base}: {exc}")
         else:
@@ -2100,11 +2154,23 @@ _UPLOAD_REVISION_CHANGED = "清洗结果或附件已变更。请刷新页面，�
 _ATTACHMENT_ALREADY_SUBMITTED = "本次交卷已有题目上传成功。为保持已提交的材料一致，附件无法更换或移除。"
 
 
+def _attachment_locked(state: dict) -> bool:
+    entries = _submission_entries(state)
+    # 已交任一题后通常不可修改。若附件所在题未成功，仍可修复它再确认。
+    if any(meta.get("uploaded") and meta.get("attachment_name") for _, _, meta in entries):
+        return True
+    return (any(meta.get("uploaded") for _, _, meta in entries)
+            and not (state.get("attachment_problem")
+                     and any(meta.get("confirmation_batch") and meta.get("attachment_name")
+                             for _, _, meta in entries)))
+
+
 def _upload_revision(state: dict) -> str:
     if not state.get("session_id"):
         return ""
     snapshot = [state.get("student_id"), state["session_id"], state.get("questions"),
-                state.get("attachment_name"), state.get("attachment_revision"), state.get("attachment_changing"),
+                state.get("attachment_name"), state.get("attachment_sha256"),
+                state.get("attachment_revision"), state.get("attachment_changing"),
                 [(i, base, meta.get("preview_revision"))
                  for i, base, meta in _submission_entries(state)]]
     return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode("utf-8")).hexdigest()
@@ -2131,11 +2197,12 @@ def _confirm_slot_entries(entries: list[tuple[int, str, dict]], state: dict, rep
             attachment_base = pending[0][0]
         elif not any(meta.get("uploaded") and meta.get("attachment_name") for _, _, meta in entries):
             attachment_base = next((base for base, meta in pending
-                                    if _may_retry_upload(meta) and meta.get("attachment_name")), None)
+                                    if meta.get("attachment_name")), pending[0][0])
     batch = uuid.uuid4().hex
     for base, meta in pending:
         meta.update(repo_url=repo_url, upload_confirmed=True, confirmation_batch=batch,
-                    attachment_name=state["attachment_name"] if base == attachment_base else "")
+                    attachment_name=state["attachment_name"] if base == attachment_base else "",
+                    attachment_sha256=state.get("attachment_sha256") if base == attachment_base else None)
         save_meta(base, meta)
     # 最后一笔持久化写入才允许 worker 补传整批；首次网络请求也在此之后。
     with _confirmation_batch_path(batch).open("xb"):
@@ -2150,12 +2217,14 @@ def _upload_slot_entries(entries: list[tuple[int, str, dict]], cfg: dict
     槽位走，避免 50MB 附件重复传输。返回 (失败题号列表, 最后一份成功的 meta)。"""
     failures: list[str] = []
     last_meta: dict | None = None
-    for i, base, meta in entries:
+    for i, base, meta in sorted(entries, key=lambda entry: not entry[2].get("attachment_name")):
         if meta.get("uploaded"):
             last_meta = last_meta or meta
             continue
         try:
             upload_session(cfg, meta)
+        except _AttachmentError:
+            raise
         except CloudError as exc:
             print(f"[exam_server] 第 {i + 1} 题上传失败: {exc}")
             failures.append(str(i + 1))
@@ -2209,7 +2278,8 @@ _EXAM_SESSION_KEYS = (
     "questions", "domain_tags", "track3_guide_text", "rerolls_left",
     "self_selected", "pending_base", "uploaded", "upload_pending",
     "upload_error", "agent_session_id", "export_method", "opened_at",
-    "finished_at", "repo_url", "attachment_name", "attachment_revision", "attachment_changing", "slots",
+    "finished_at", "repo_url", "attachment_name", "attachment_revision", "attachment_sha256",
+    "attachment_problem", "attachment_changing", "slots",
 )
 
 
@@ -2408,6 +2478,7 @@ PAGE = """<!DOCTYPE html>
     <input type="file" id="project-attachment-file" accept=".zip"
            style="max-width:430px;font-size:15px;padding:8px">
     <span id="project-attachment-info" class="muted"></span>
+    <button id="project-attachment-del" class="secondary hidden" onclick="delAttachment()">移除附件</button>
   </div>
   <button class="big" id="project-submit-btn" style="background:#1e8449;max-width:430px"
           onclick="submitOwnProject()">提交自有项目，完成交卷</button>
@@ -3440,7 +3511,7 @@ function renderAttachment() {
   const info = document.getElementById("attachment-info");
   const del = document.getElementById("attachment-del");
   if (state.attachment_name) {
-    info.textContent = "已选附件：" + state.attachment_name;
+    info.textContent = "已选附件：" + state.attachment_name + " " + (state.attachment_problem || "");
     del.classList.remove("hidden");
   } else {
     info.textContent = "";
@@ -3466,6 +3537,8 @@ async function uploadAttachment() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || ("上传失败 HTTP " + res.status));
     state.attachment_name = data.attachment_name;
+    state.attachment_revision = data.attachment_revision;
+    state.attachment_problem = "";
     state.upload_revision = data.upload_revision;
     input.value = "";
     renderAttachment();
@@ -3480,6 +3553,9 @@ async function delAttachment() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || ("请求失败 HTTP " + res.status));
     state.attachment_name = "";
+    state.attachment_revision = data.attachment_revision;
+    state.attachment_problem = "";
+    renderProjectAttachment();
     state.upload_revision = data.upload_revision;
     renderAttachment();
     updateReviewRevision(data);
@@ -3712,6 +3788,7 @@ async function openAccountPage() {
 function renderProjectAttachment() {
   const info = document.getElementById("project-attachment-info");
   if (!info) return;
+  document.getElementById("project-attachment-del").classList.toggle("hidden", !state.attachment_name);
   info.textContent = state.attachment_name
     ? "已附材料：" + state.attachment_name + "（重新选择可替换）" : "";
 }
@@ -3727,6 +3804,8 @@ async function uploadProjectAttachment() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || ("上传失败 HTTP " + res.status));
     state.attachment_name = data.attachment_name;
+    state.attachment_revision = data.attachment_revision;
+    state.attachment_problem = "";
     input.value = "";
     renderProjectAttachment();
   } catch (e) { showErr(e.message); }
@@ -3745,7 +3824,7 @@ async function submitOwnProject() {
   btn.disabled = true;
   showNote("正在提交自有项目，请稍候…");
   try {
-    state = await api("/api/submit_project", {repo_url: repoUrl});
+    state = await api("/api/submit_project", {repo_url: repoUrl, attachment_revision: state.attachment_revision});
     showNote("");
     render();
   } catch (e) {
@@ -4110,7 +4189,8 @@ class ExamHandler(BaseHTTPRequestHandler):
             if self.path == "/api/open_account_page":
                 return self._open_account_page()
             if self.path == "/api/submit_project":
-                return self._submit_project()
+                with _upload_lock:
+                    return self._submit_project()
             if self.path == "/api/kit_update/download":
                 return self._kit_update_download()
             if self.path == "/api/kit_update/open_folder":
@@ -4347,7 +4427,8 @@ class ExamHandler(BaseHTTPRequestHandler):
             # 尤其是 repo_url——每次交卷单独问一次，不带入下一领域
             for k in ("pending_base", "uploaded", "upload_pending", "upload_error",
                       "agent_session_id", "export_method", "finished_at",
-                      "attachment_name", "attachment_revision", "attachment_changing", "repo_url", "slots"):
+                      "attachment_name", "attachment_revision", "attachment_sha256",
+                      "attachment_problem", "attachment_changing", "repo_url", "slots"):
                 state.pop(k, None)
         state.update({
             "stage": "enrolled",
@@ -4835,6 +4916,16 @@ class ExamHandler(BaseHTTPRequestHandler):
 
     def _upload_confirmed(self, state: dict, repo_url: str, *, confirm: bool):
         """持有上传锁：明确确认时才能加入补传队列，重试不会授予确认。"""
+        try:
+            if confirm and not any(m.get("uploaded") and m.get("attachment_name")
+                                   for _, _, m in _submission_entries(state)):
+                _checked_attachment(state)
+            return self._send_confirmed(state, repo_url, confirm=confirm)
+        except _AttachmentError:
+            _pause_attachment_upload(state)
+            raise
+
+    def _send_confirmed(self, state: dict, repo_url: str, *, confirm: bool):
         if _slot_count(state) > 1:
             return self._upload_all_slots(state, repo_url, confirm=confirm)
         base = state.get("pending_base", "")
@@ -4855,6 +4946,7 @@ class ExamHandler(BaseHTTPRequestHandler):
         if confirm:
             meta["repo_url"] = repo_url
             meta["attachment_name"] = state.get("attachment_name", "")
+            meta["attachment_sha256"] = state.get("attachment_sha256")
             meta["upload_confirmed"] = True
             save_meta(base, meta)
             state["repo_url"] = repo_url
@@ -4863,6 +4955,8 @@ class ExamHandler(BaseHTTPRequestHandler):
                 {"error": "此清洗件尚未确认。请刷新页面，预览后点「确认上传」。"}, status=400)
         try:
             upload_session(self.cfg, meta)
+        except _AttachmentError:
+            raise
         except CloudError as exc:
             state.update({"stage": "finished", "uploaded": False,
                           "upload_pending": True,
@@ -4918,7 +5012,10 @@ class ExamHandler(BaseHTTPRequestHandler):
         auth_token = state.get("auth_token")
         if not auth_token:
             return self._send_json({"error": "请先登录"}, status=400)
-        repo_url = str(self._read_body().get("repo_url", "")).strip()
+        body = self._read_body()
+        if body.get("attachment_revision") != state.get("attachment_revision"):
+            return self._send_json({"error": _UPLOAD_REVISION_CHANGED}, status=409)
+        repo_url = str(body.get("repo_url", "")).strip()
         if not repo_url:
             return self._send_json({"error": "请填写 GitHub 仓库链接"}, status=400)
         if not repo_url.startswith(("http://", "https://")):
@@ -4926,10 +5023,9 @@ class ExamHandler(BaseHTTPRequestHandler):
                 {"error": "仓库链接格式不正确：须以 http:// 或 https:// 开头"
                           "（如 https://github.com/用户名/仓库名）"}, status=400)
         fields = {"repo_url": repo_url}
-        files: list[tuple[str, Path]] = []
-        att = self._attachment_path(state)
-        if state.get("attachment_name") and att is not None and att.exists():
-            files.append(("attachment", att))
+        files: list[tuple[str, Path | _Attachment]] = []
+        if attachment := _checked_attachment(state):
+            files.append(("attachment", attachment))
         cfg = self.cfg
         try:
             cloud_request(
@@ -5088,7 +5184,7 @@ class ExamHandler(BaseHTTPRequestHandler):
             if (dest is None or state.get("student_id") != student_id
                     or state.get("session_id") != initial.get("session_id")):
                 return self._send_json({"error": "登录状态已变更，请刷新页面"}, status=400)
-            if any(meta.get("uploaded") for _, _, meta in _submission_entries(state)):
+            if _attachment_locked(state):
                 return self._send_json({"error": _ATTACHMENT_ALREADY_SUBMITTED}, status=409)
             previous_revision = _upload_revision(state)
             PENDING_DIR.mkdir(exist_ok=True)
@@ -5098,16 +5194,19 @@ class ExamHandler(BaseHTTPRequestHandler):
             save_state(state)
             dest.write_bytes(data)
             state["attachment_name"] = filename
+            state["attachment_sha256"] = hashlib.sha256(data).hexdigest()
+            state.pop("attachment_problem", None)
             state.pop("attachment_changing")
             save_state(state)
             revision = _upload_revision(state)
         self._send_json({"attachment_name": filename, "size": length,
+                         "attachment_revision": state["attachment_revision"],
                          "previous_upload_revision": previous_revision, "upload_revision": revision})
 
     def _delete_attachment(self):
         with _upload_lock:
             state = load_state()
-            if any(meta.get("uploaded") for _, _, meta in _submission_entries(state)):
+            if _attachment_locked(state):
                 return self._send_json({"error": _ATTACHMENT_ALREADY_SUBMITTED}, status=409)
             previous_revision = _upload_revision(state)
             dest = self._attachment_path(state)
@@ -5118,10 +5217,13 @@ class ExamHandler(BaseHTTPRequestHandler):
                 save_state(state)
                 dest.unlink(missing_ok=True)
             state.pop("attachment_name", None)
+            state.pop("attachment_sha256", None)
+            state.pop("attachment_problem", None)
             state.pop("attachment_changing", None)
             save_state(state)
             revision = _upload_revision(state)
-        self._send_json({"ok": True, "previous_upload_revision": previous_revision,
+        self._send_json({"ok": True, "attachment_revision": state.get("attachment_revision"),
+                         "previous_upload_revision": previous_revision,
                          "upload_revision": revision})
 
 

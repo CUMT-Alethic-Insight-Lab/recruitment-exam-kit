@@ -4,6 +4,7 @@ stdlib unittest，无第三方依赖；接收机在用例内以临时端口起�
 """
 
 import http.client
+import hashlib
 import json
 import tempfile
 import threading
@@ -177,6 +178,7 @@ class TestUploadSessionLan(unittest.TestCase):
             "cleaned_md": "a/cleaned.md",
             "repo_url": "https://git.example/r",
             "attachment_name": "attachment_08260001.zip",
+            "attachment_sha256": hashlib.sha256(b"zip").hexdigest(),
             "uploaded": False,
         }
         self.cfg = {"upload_mode": "lan", "lan_receiver_base": self.rx.base,
