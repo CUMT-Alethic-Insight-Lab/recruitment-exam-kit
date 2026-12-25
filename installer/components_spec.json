@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated": "2026-12-24",
+  "updated": "2026-12-25",
   "authority": "数值已按 R1 线 COMPONENTS.md（实测验证日期 2026-09-05）回填核对；SHA256 与 payload_cache/ 现有文件自算哈希一致。installer_app.py 只读本文件取参数，不硬编码任何版本号。2026-12-24 按 COMPONENTS.md §7 重制 tailscale 组件，压缩包附第三方许可证和构建来源记录。",
   "placeholders": {
     "说明": "所有曾标 TODO 的字段已按 COMPONENTS.md 回填；COMPONENTS.md 后续更新（如 opencode 版本刷新）时直接覆盖本文件对应字段即可。",
@@ -22,13 +22,17 @@
       "verify_files": [
         "%LOCALAPPDATA%\\Programs\\Python\\Python312\\python.exe"
       ],
-      "verify_cmds": [
-        "py -3.12 --version",
-        "python --version"
-      ],
-      "version_regex": "3\\.12",
+      "version_regex": "3\\.(?:1[2-9]|[2-9]\\d+)\\.\\d+\\S* .+",
       "path_append": [],
-      "notes": "Python 官方安装器自己写注册表/PATH（PrependPath=1），属常规系统软件行为，不受『考试系统不进注册表』承诺约束；安装器代理勿重复追加 Python 的 PATH（COMPONENTS.md §8）。参数经官方文档确认（docs.python.org/3.12/using/windows.html）。"
+      "notes": "Python 官方安装器自己写注册表/PATH（PrependPath=1），属常规系统软件行为，不受『考试系统不进注册表』承诺约束；安装器代理勿重复追加 Python 的 PATH（COMPONENTS.md §8）。参数经官方文档确认（docs.python.org/3.12/using/windows.html）。",
+      "probe_args": [
+        "-B",
+        "-c",
+        "import sys,sqlite3,ssl,http.server;print(sys.version.split()[0],sys.executable);sys.exit(0 if (3,12)<=sys.version_info[:2]<(4,0) else 1)"
+      ],
+      "launcher_args": [
+        "-3.12"
+      ]
     },
     "node": {
       "label": "Node.js（便携版）",
@@ -64,14 +68,14 @@
       "verify_files": [
         "%LOCALAPPDATA%\\Programs\\AlethicTools\\git\\cmd\\git.exe"
       ],
-      "verify_cmds": [
-        "git --version"
-      ],
-      "version_regex": "",
+      "version_regex": "git version 2\\.\\d+\\.\\d+(?:\\.[A-Za-z0-9.]+)?",
       "path_append": [
         "%LOCALAPPDATA%\\Programs\\AlethicTools\\git\\cmd"
       ],
-      "notes": "目录名小写 git（COMPONENTS.md §3）。-o 与路径之间必须无空格（7-Zip SFX 语法），写成单 token \"-o{target}\"。PATH 只加 cmd\\ 子目录（官方推荐；R1 实测 bin\\git.exe 与 cmd\\git.exe 均可用）。"
+      "notes": "目录名小写 git（COMPONENTS.md §3）。-o 与路径之间必须无空格（7-Zip SFX 语法），写成单 token \"-o{target}\"。PATH 只加 cmd\\ 子目录（官方推荐；R1 实测 bin\\git.exe 与 cmd\\git.exe 均可用）。",
+      "probe_args": [
+        "--version"
+      ]
     },
     "pwsh": {
       "label": "PowerShell 7（便携版）",
