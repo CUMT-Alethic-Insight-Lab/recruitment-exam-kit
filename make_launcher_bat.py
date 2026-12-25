@@ -57,7 +57,7 @@ cd /d "%~dp0"
 set "CONFIG=%~dp0config.json"
 if not exist "%CONFIG%" (
     echo.
-    echo [失败] 缺少 config.json，请确认「招新考试系统」文件夹已完整解压，不要只解压部分文件。
+    echo [失败] 缺少 config.json。请保留作答数据，联系组织者恢复原配置。
     echo.
     pause
     exit /b 1
@@ -76,7 +76,7 @@ set "WEBCMD=kimi web"
 set "WORKDIR=%~dp0"
 set "PORT=8899"
 set "ENVBAT=%TEMP%\exam_env_%RANDOM%.bat"
-"%PYEXE%" %PYARGS% -c "import json;c=json.load(open(r'%CONFIG%',encoding='utf-8'));a=c.get('agent','kimi');a=a if a in ('kimi','opencode') else 'kimi';w=c.get(a+'_web_cmd') or (a+' web');d=c.get('agent_workdir') or '';p=str(int(c.get('exam_port',8899)));q=chr(34);L=['set '+q+'AGENT='+a+q,'set '+q+'WEBCMD='+w+q,'set '+q+'WORKDIR='+d+q,'set '+q+'PORT='+p+q];open(r'%ENVBAT%','w',encoding='mbcs',errors='replace').write(chr(10).join(L))"
+"%PYEXE%" %PYARGS% -c "import json,os;c=json.load(open(os.environ['CONFIG'],encoding='utf-8'));a=c.get('agent','kimi');a=a if a in ('kimi','opencode') else 'kimi';w=c.get(a+'_web_cmd') or (a+' web');d=c.get('agent_workdir') or '';p=str(int(c.get('exam_port',8899)));q=chr(34);L=['set '+q+'AGENT='+a+q,'set '+q+'WEBCMD='+w+q,'set '+q+'WORKDIR='+d+q,'set '+q+'PORT='+p+q];open(os.environ['ENVBAT'],'w',encoding='mbcs',errors='replace').write(chr(10).join(L))"
 if errorlevel 1 (
     echo [失败] 无法读取配置或写入临时文件，请联系组织者。
     pause

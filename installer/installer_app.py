@@ -867,7 +867,7 @@ class Engine:
             if rc != 0:
                 raise InstallError(
                     "%s 装好了，但启动自检没有通过（点「重试」可再试一次；"
-                    "多次失败请把安装文件夹里的「安装日志.txt」发给组织者）。" % label,
+                    "多次失败请向组织者提供脱敏后的错误片段）。" % label,
                     "post_install_check %r -> rc=%s out=%s" % (check, rc, out[:2000]))
             self.logger.say("%s 启动自检通过。" % label,
                             "post_install_check ok: %s" % out.strip().splitlines()[:1])
@@ -928,7 +928,7 @@ class Engine:
         if rc != 0:
             raise InstallError(
                 "Kimi Code 装好了，但启动自检没有通过（点「重试」可再试一次；"
-                "多次失败请把安装文件夹里的「安装日志.txt」发给组织者）。",
+                "多次失败请向组织者提供脱敏后的错误片段）。",
                 "kimi.cmd --version -> rc=%s out=%s" % (rc, out[:2000]))
         self.logger.say("Kimi Code 启动自检通过。",
                         "shim=%s version=%s" % (shim_path, out.strip().splitlines()[:1]))
@@ -1143,7 +1143,7 @@ def run_gui():
                     messagebox.showerror(
                         "安装器遇到意外问题",
                         "发生了一个预料之外的错误，安装可能中断。\n%s\n\n"
-                        "请把这个文件发给组织者，已装好的部分重开安装器会自动识别并跳过。"
+                        "请只向组织者提供脱敏后的错误片段。重新运行安装器可再次检测组件。"
                         % ("错误记录已保存到桌面：%s" % dump if dump
                            else "错误记录已保存到临时目录（%s）。" % tempfile.gettempdir()))
                 except Exception:
@@ -1223,11 +1223,11 @@ def run_gui():
                         where = ("\n\n为方便排障，完整日志已复制一份到桌面：\n%s"
                                  "（安装文件夹里的「安装日志.txt」也有同样内容）" % dump
                                  if dump else
-                                 "\n\n完整日志在安装文件夹的「安装日志.txt」里，请发给组织者。")
+                                 "\n\n完整日志在安装文件夹的「安装日志.txt」里。")
                         retry = messagebox.askretrycancel(
                             "安装遇到问题",
-                            friendly + where + "\n\n要重试这一步吗？（点「取消」结束安装，"
-                                       "已装好的部分不会坏）")
+                            friendly + where + "\n日志可能包含用户名和路径，只向组织者提供脱敏后的错误片段。"
+                                       "\n\n要重试这一步吗？点「取消」可结束安装，不会自动回退。")
                         if retry:
                             self.pages["ProgressPage"].set_running()
                             self.run_from(idx)
@@ -1433,7 +1433,7 @@ def run_gui():
                 go_on = messagebox.askyesno(
                     "已存在安装文件夹",
                     "桌面上已经有「%s」文件夹（可能之前安装过）。\n\n"
-                    "选「是」：进入修复模式，更新程序并保留考试配置和作答数据。"
+                    "请先关闭服务，备份整个安装目录及自定义工作目录。\n选「是」进入修复模式，更新程序并保留考试配置和作答数据。"
                     "作答工具采用本次选择，已装组件自动跳过。\n"
                     "选「否」：退出安装器（什么都不会改动）。"
                     % INSTALL_DIR_NAME)
@@ -1632,14 +1632,14 @@ def run_gui():
                 "2. 等浏览器自动打开机试页面，同时你的 AI 工具（%s）会自动打开；"
                 % AGENT_LABELS[wz.agent],
                 "3. 在机试页面登录学号、看题，在 AI 工具里作答；",
-                "4. 答完回到机试页面，点大按钮「清洗并上传」就完成交卷。"])
+                "4. 逐题清洗并检查预览和附件，确认上传后核对每题收件状态。"])
             block("想单独使用 AI 工具时", [
                 "按键盘 Win + R，输入 cmd 回车，在黑窗口里输入：%s"
                 % ("kimi" if wz.agent == "kimi" else "opencode"),
                 "（安装时已把工具登记进系统，任何位置都能直接用。）"])
             block("如何卸载考试系统", [
-                "直接删除桌面的「%s」文件夹即可，" % INSTALL_DIR_NAME,
-                "考试系统不进注册表、没有其他残留。"])
+                "先核对收件、备份数据，再处理桌面的「%s」文件夹和启动快捷方式。" % INSTALL_DIR_NAME,
+                "另装的软件、PATH 设置和外部工作目录会保留。"])
             block("长期送你的软件", [
                 "Python / Node.js / Git / PowerShell 7 已经作为正常软件装进你的电脑，"
                 "可以长期使用；",
@@ -1647,7 +1647,7 @@ def run_gui():
                 "想让 Windows 11 终端默认用 PowerShell 7：打开「终端」→ 设置 → 启动 →",
                 "默认配置文件 → 选「PowerShell 7 (Alethic)」（不改也完全不影响考试）。"])
             block("遇到问题？", [
-                "把桌面「%s」文件夹里的「安装日志.txt」发给社团，我们帮你看。" % INSTALL_DIR_NAME,
+                "查看桌面「%s」里的「安装日志.txt」，只提供脱敏后的错误片段。" % INSTALL_DIR_NAME,
                 "也可以重新运行本安装器：已装好的部分会自动识别并跳过。"])
             text.configure(state="disabled")
             text.tag_configure("h", font=F(12, True), foreground="#1d4ed8",
