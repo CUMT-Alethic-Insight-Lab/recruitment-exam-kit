@@ -373,6 +373,7 @@ class TestUploadSession(unittest.TestCase):
         att = es.PENDING_DIR / "attachment_08260001.zip"
         att.write_bytes(b"PK\x03\x04zipdata")
         self.meta["attachment_name"] = "work.zip"
+        self.meta["attachment_sha256"] = hashlib.sha256(att.read_bytes()).hexdigest()
         es.upload_session(self._cfg(), self.meta)
         _, files = _parse_multipart(
             self.httpd.requests[0]["body"], self.httpd.requests[0]["content_type"])
@@ -1062,9 +1063,10 @@ class TestSubmitProjectFlow(TestAuthFlowBase):
         self.assertEqual(state["repo_url"], "https://github.com/x/y")
 
     def test_submit_with_attachment_includes_file(self):
-        self.write_logged_in(attachment_name="work.zip")
         att = es.PENDING_DIR / "attachment_08260001.zip"
         att.write_bytes(b"PK\x03\x04zipdata")
+        self.write_logged_in(attachment_name="work.zip",
+                             attachment_sha256=hashlib.sha256(att.read_bytes()).hexdigest())
         status, _ = self._post_project({"repo_url": "https://github.com/x/y"})
         self.assertEqual(status, 200)
         req = self.cloud.requests[-1]
@@ -1074,9 +1076,10 @@ class TestSubmitProjectFlow(TestAuthFlowBase):
 
     def test_submit_calls_cloud_request_multipart_contract(self):
         # mock cloud_request 断言 FormData 字段与 Bearer（不含真实网络）
-        self.write_logged_in(attachment_name="work.zip")
         att = es.PENDING_DIR / "attachment_08260001.zip"
         att.write_bytes(b"PK")
+        self.write_logged_in(attachment_name="work.zip",
+                             attachment_sha256=hashlib.sha256(att.read_bytes()).hexdigest())
         with mock.patch.object(
                 es, "cloud_request", return_value=(200, {"ok": True})) as cr:
             status, out = self._post_project(
@@ -1088,7 +1091,7 @@ class TestSubmitProjectFlow(TestAuthFlowBase):
         self.assertTrue(args[2].endswith("/applications/me/project"))
         self.assertEqual(kwargs["multipart_fields"],
                          {"repo_url": "https://github.com/x/y"})
-        self.assertEqual(kwargs["multipart_files"], [("attachment", att)])
+        self.assertEqual(kwargs["multipart_files"], [("attachment", es._Attachment(att.name, b"PK"))])
         self.assertEqual(kwargs["bearer"], _AUTH_TOKEN)
 
     def test_submit_conflict_409_friendly(self):
