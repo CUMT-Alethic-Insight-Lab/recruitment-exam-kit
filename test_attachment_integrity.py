@@ -178,6 +178,31 @@ class TestAttachmentIntegrity(fixtures._UploadFlowTestCase):
         self.assertNotIn("pending_sync", es.load_meta("answer"))
         es._P2P.effective_cfg.assert_not_called()
 
+    def test_multi_question_routes_are_not_mixed(self):
+        cfg = dict(self.httpd.cfg, upload_mode="cloud", p2p_enabled=True)
+        receipt = json.dumps(dict(session_id="s", campaign_id=cfg["campaign_id"],
+                                  status="uploaded", received_slots=[0, 1])).encode()
+        with mock.patch.object(es, "_http_transport", return_value="curl"), \
+                mock.patch.object(es, "_curl_exe", return_value="curl"), \
+                mock.patch.object(es, "_is_cf_fronted", return_value=False), \
+                mock.patch.object(es, "_curl_exec", return_value=(200, receipt)) as send, \
+                mock.patch.object(es, "upload_session_lan") as lan:
+            for slot in (0, 1):
+                es.upload_session(cfg, dict(self.meta, slot_index=slot))
+            self.assertEqual(send.call_count, 2)
+            self.assertIn("X-Submission-Receipt: 1", send.call_args.args[0])
+            lan.assert_not_called()
+            es._P2P.effective_cfg.assert_not_called()
+            cfg["upload_mode"] = "lan"
+            for slot in (0, 1):
+                es.upload_session(cfg, dict(self.meta, slot_index=slot))
+            self.assertEqual(lan.call_count, 2)
+            with mock.patch.object(es, "_check_staged_receipt", return_value=False):
+                with self.assertRaises(es._PendingSync):
+                    es.upload_session(cfg, dict(self.meta, pending_sync=True, slot_index=0))
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(lan.call_count, 2)
+
     def test_p2p_uses_same_bytes_on_fallback(self):
         self.att.write_bytes(b"PK-first")
         meta = dict(self.meta, attachment_name="work.zip",

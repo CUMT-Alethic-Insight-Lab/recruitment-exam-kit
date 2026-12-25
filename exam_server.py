@@ -67,7 +67,7 @@ EXPORT_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 手动提供的会话导出文件�
 # 机试包自身版本（OTA 检测用）：格式 YYYY.M.D-N，与云端
 # recruitment-exam-platform/server/static/kit-version.json 的 version 按 int 元组比较。发新安装包时
 # 同步抬高这里与 kit-version.json（步骤见 README「构建与安装包发布」段）。
-KIT_VERSION = "2026.12.24-1"
+KIT_VERSION = "2026.12.25-1"
 
 DEFAULT_CONFIG = {
     "cloud_base": "https://alethicinsight.com/recruitment",
@@ -630,16 +630,17 @@ def _check_staged_receipt(cfg: dict, meta: dict) -> bool:
 
 def upload_session(cfg: dict, meta: dict) -> None:
     """上传一个清洗后的交卷。upload_mode=lan 时分流到局域网接收机（文件不走公网，
-    云端只收轻量标记）；cloud 模式下先试 P2P 直连（tailnet 内的实验室接收机，
+    云端只收轻量标记）；cloud 多题固定直传，单题先试 P2P 直连（tailnet 内的实验室接收机，
     见 _P2P），不可用再直传云端。成功（含 409 already_uploaded 幂等）直接返回；
     401/4xx/5xx/网络错误抛 CloudError。"""
     if meta.get("campaign_id", cfg["campaign_id"]) != cfg["campaign_id"]:
         raise CloudError("本地记录与当前考试批次不同，暂不补传。", friendly=True)
-    if meta.get("pending_sync"):
+    staged = bool(meta.get("pending_sync"))
+    if staged:
         if _check_staged_receipt(cfg, meta):
             return
-        # 已暂存的云端件只向同一云端补传，不在重启后切换到 LAN。
-        p2p_cfg = None
+        if cfg.get("upload_mode") == "lan":
+            raise _PendingSync("考场已改用局域网，等待原云端交卷回执。", status=202, friendly=True)
     elif cfg.get("upload_mode") == "lan":
         return upload_session_lan(cfg, meta)
     try:
@@ -649,7 +650,10 @@ def upload_session(cfg: dict, meta: dict) -> None:
             # 保留暂存记录和查询资格。缺失的本地附件不能覆盖热备副本。
             raise _PendingSync("附件不可用，暂停重发并等待正式收件。", status=202, friendly=True)
         raise
-    if not meta.get("pending_sync"):
+    # 主库目前仅按整卷标记 LAN。多题在 cloud 模式下统一使用已配置的云端，
+    # 避免前题走接收机、后题回退云端时评审无法定位全部材料。
+    p2p_cfg = None
+    if not staged and meta.get("slot_index") is None:
         p2p_cfg = _P2P.effective_cfg(cfg)
     if p2p_cfg is not None:
         try:

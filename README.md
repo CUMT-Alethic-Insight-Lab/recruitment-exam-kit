@@ -7,6 +7,14 @@ Alethic Insight 招新机试的 **Windows 考生端、会话清洗器与离线�
 - 本仓权威来源：<https://github.com/CUMT-Alethic-Insight-Lab/recruitment-exam-kit>。
 - 服务端与 HTTP 契约权威来源：[recruitment-exam-platform](https://github.com/CUMT-Alethic-Insight-Lab/recruitment-exam-platform)。
 
+## 2026.12.25-1 维护候选
+
+先更新考试服务，再配套更新考生端。按[逐题回执约定](https://github.com/CUMT-Alethic-Insight-Lab/recruitment-exam-platform/blob/main/docs/SUBMISSION_RECEIPTS.md)核对所交题目。热备收到文件时显示待同步。客户端保留本机材料，重启后继续对账。已选附件缺失、内容变化或旧记录缺少附件摘要时，客户端会暂停发送，避免漏交附件。
+
+多题考试按配置使用单一路径。cloud 模式直传云端，lan 模式只向接收机发送文件。多题暂不自动尝试 P2P，避免不同题目的材料分散在接收机和云端。单题 cloud 模式仍可尝试 P2P。已有待传或部分上传记录时，请先核对收件位置，避免中途换版或切换模式。
+
+这是维护版本的源码说明，正式安装包与开放时间以当届公告为准。
+
 ## 2026.12.24-1 升级说明
 
 清洗后先核对每题预览与附件，再确认交卷。后台只补传已确认的内容。更换预览或附件后，旧页面的确认会失效。旧版没有确认标记的待传件需重新预览确认。请先关闭旧服务再升级，刷新所有旧页面。升级前备份考试目录，修复安装后核对原考试地址、届次和上传模式。
